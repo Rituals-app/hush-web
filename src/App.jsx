@@ -11,7 +11,7 @@ import { DesktopWindowFloorSync } from './components/desktop/DesktopWindowFloorS
 import { useSingleTab } from './hooks/useSingleTab';
 import { useDesktopShell } from './hooks/useDesktopShell';
 import { buildGuildRouteRef } from './lib/slugify';
-import { hasPendingSpaceEntry } from './lib/ritualsSpace';
+import { hasPendingQuietJoin, hasPendingSpaceEntry, postToRitualsHost } from './lib/ritualsSpace';
 import { Toaster } from './components/ui/sonner';
 import { UpdateRequiredDialog } from './components/UpdateRequiredDialog';
 import { ChunkErrorBoundary } from './components/ChunkErrorBoundary.jsx';
@@ -225,6 +225,12 @@ export default function App() {
   // itself, so upstream's favicon theme sync is gone.
   const [preferThisTab] = useState(() => hasPendingSpaceEntry());
   const { isBlockedTab, takeOver } = useSingleTab({ preferThisTab });
+  // Train 27: the hidden quiet join page never takes the session over; when
+  // another Space tab holds it, the host hears why nothing was joined.
+  const [quietEntry] = useState(() => hasPendingQuietJoin());
+  useEffect(() => {
+    if (isBlockedTab && quietEntry) postToRitualsHost({ type: 'join-failed', reason: 'other_tab' });
+  }, [isBlockedTab, quietEntry]);
   const blockedFlow = location.pathname === '/link-device'
     ? 'device-link'
     : 'generic';

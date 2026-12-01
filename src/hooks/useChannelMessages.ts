@@ -22,6 +22,7 @@ import * as React from "react"
 import * as api from "@/lib/api"
 import { getDeviceId } from "@/hooks/useAuth"
 import { useMLS } from "@/hooks/useMLS"
+import { reportSpaceChannelGroup } from "@/lib/ritualsSpaceJoin"
 import {
   MAX_ENVELOPE_BYTES,
   decodeEnvelopeV1FromString,
@@ -451,7 +452,7 @@ export function useChannelMessages(
     channelId: channelId ?? undefined,
     baseUrl,
   }) as {
-    ensureChannelGroup?: () => Promise<void>
+    ensureChannelGroup?: () => Promise<boolean | void>
     encryptForChannel: (plaintext: string) => Promise<{ ciphertext: Uint8Array }>
     decryptFromChannel: (bytes: Uint8Array) => Promise<string>
     getCachedMessage?: (id: string) => Promise<CachedMessage | null>
@@ -462,9 +463,15 @@ export function useChannelMessages(
   // ensureChannelGroup), so everyone present can read the first message.
   const ensureChannelGroupRef = React.useRef(mls.ensureChannelGroup)
   ensureChannelGroupRef.current = mls.ensureChannelGroup
+  // Train 27: an open from Rituals hears the result once (joined or the
+  // page's error message), through reportSpaceChannelGroup.
   React.useEffect(() => {
     if (!channelId || !serverId || !currentUserId) return
-    void ensureChannelGroupRef.current?.()
+    const ensure = ensureChannelGroupRef.current
+    if (!ensure) return
+    void Promise.resolve(ensure())
+      .then((ok) => reportSpaceChannelGroup({ serverId, channelId, ok: ok === true }))
+      .catch(() => reportSpaceChannelGroup({ serverId, channelId, ok: false }))
   }, [channelId, serverId, currentUserId])
 
   const decryptDepsRef = React.useRef<DecryptDeps>({

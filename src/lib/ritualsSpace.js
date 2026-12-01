@@ -12,6 +12,10 @@
  * - The client never verifies the signature (the server does); it only
  *   reads the display fields (`dn`, `un`, `name`) to pick a username and a
  *   display name for a new identity.
+ * - Train 27 (2026-11-30): a friend conversation's ticket also carries
+ *   `kind:"friend"` and `peer` (the friend's first name), and a background
+ *   join ticket carries `quiet:true`. These are display hints only, read the
+ *   same way; a ticket without them behaves as before.
  */
 
 import { QUIET_UPDATE_STORAGE_KEY } from './quietUpdate';
@@ -94,8 +98,12 @@ export async function ensureSpaceAccount(ticket) {
   // switch: it is not identity data, and losing it would allow a second
   // automatic reload within the retry window.
   let quietUpdateAt = null;
+  // The frame's parent origin is not identity data either: a reload for a new
+  // account carries no `#o=`, and the frame must keep answering its parent.
+  let keptParentOrigin = null;
   try {
     quietUpdateAt = window.sessionStorage.getItem(QUIET_UPDATE_STORAGE_KEY);
+    keptParentOrigin = window.sessionStorage.getItem(PARENT_ORIGIN_STORAGE_KEY);
   } catch {
     // Storage unavailable: there is no guard to keep.
   }
@@ -107,6 +115,7 @@ export async function ensureSpaceAccount(ticket) {
   }
   try {
     if (quietUpdateAt !== null) window.sessionStorage.setItem(QUIET_UPDATE_STORAGE_KEY, quietUpdateAt);
+    if (keptParentOrigin !== null) window.sessionStorage.setItem(PARENT_ORIGIN_STORAGE_KEY, keptParentOrigin);
   } catch {
     // Without storage the guard could not be kept anyway.
   }
@@ -313,10 +322,21 @@ export function subscribeSpaceTicket(listener) {
   return () => window.removeEventListener(TICKET_EVENT, handler);
 }
 
-/** True when this page load is a Rituals space entry with a ticket. */
+/**
+ * True when this page load is a Rituals space entry with a ticket that a
+ * person opened. A quiet join ticket (`quiet:true`) is not one: the hidden
+ * joiner never takes the session over from a Space tab the person has open.
+ */
 export function hasPendingSpaceEntry() {
   if (typeof window === 'undefined') return false;
-  return isSpacePath(window.location.pathname) && Boolean(readSpaceTicket());
+  const ticket = isSpacePath(window.location.pathname) ? readSpaceTicket() : null;
+  return Boolean(ticket) && !isQuietSpaceTicket(ticket);
+}
+
+/** True when this page load holds a quiet join ticket on `/space`. */
+export function hasPendingQuietJoin() {
+  if (typeof window === 'undefined') return false;
+  return isSpacePath(window.location.pathname) && isQuietSpaceTicket(readSpaceTicket());
 }
 
 // ── Ticket payload (display fields only; unverified) ───────────────────────
@@ -330,13 +350,37 @@ function base64UrlToBytes(value) {
   return bytes;
 }
 
+/** Longest friend name kept from a ticket, in code points. */
+export const SPACE_PEER_MAX = 40;
+// Control and format characters (bidi overrides, zero-width marks) and the
+// two Unicode line separators never reach the screen.
+const PEER_DROP_RE = /[\p{Cc}\p{Cf}\u2028\u2029]/gu;
+
+/**
+ * The friend's name from a ticket, as plain text for display: control
+ * characters dropped, spaces collapsed, at most SPACE_PEER_MAX code points.
+ * Rendered as text only, never as HTML.
+ *
+ * @param {unknown} value
+ * @returns {string|undefined}
+ */
+export function sanitizeSpacePeer(value) {
+  if (typeof value !== 'string') return undefined;
+  const cleaned = value.replace(PEER_DROP_RE, '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return undefined;
+  return Array.from(cleaned).slice(0, SPACE_PEER_MAX).join('').trim() || undefined;
+}
+
 /**
  * Decodes the ticket payload for display hints. Never trust these fields
  * for authorization: the server verifies the signature on claim and
- * registration.
+ * registration. `kind` is "friend" for a conversation between two friends
+ * (anything else is dropped), `peer` the friend's first name as text, and
+ * `quiet` true only for a background join ticket.
  *
  * @param {string} ticket
- * @returns {{ dn?: string, un?: string, name?: string, role?: string, exp?: number, acct?: string }|null}
+ * @returns {{ dn?: string, un?: string, name?: string, role?: string, exp?: number, acct?: string,
+ *   kind?: 'friend', peer?: string, quiet?: true }|null}
  */
 export function readSpaceTicketHints(ticket) {
   if (!isPlausibleSpaceTicket(ticket)) return null;
@@ -352,10 +396,45 @@ export function readSpaceTicketHints(ticket) {
       role: typeof parsed.role === 'string' ? parsed.role : undefined,
       exp: Number.isFinite(parsed.exp) ? parsed.exp : undefined,
       acct: typeof parsed.acct === 'string' && ACCOUNT_RE.test(parsed.acct) ? parsed.acct : undefined,
+      kind: parsed.kind === 'friend' ? 'friend' : undefined,
+      peer: parsed.kind === 'friend' ? sanitizeSpacePeer(parsed.peer) : undefined,
+      quiet: parsed.quiet === true ? true : undefined,
     };
   } catch {
     return null;
   }
+}
+
+/** True for a background join ticket (`quiet:true` in its payload). */
+export function isQuietSpaceTicket(ticket) {
+  return readSpaceTicketHints(ticket)?.quiet === true;
+}
+
+/**
+ * True when the ticket names a Rituals account other than the one this
+ * browser's Space identity belongs to (such a ticket wipes and re-provisions
+ * at the next boot, src/main.jsx ensureSpaceAccount).
+ *
+ * @param {string} ticket
+ * @returns {boolean}
+ */
+export function isOtherSpaceAccount(ticket) {
+  const acct = readSpaceTicketHints(ticket)?.acct;
+  return Boolean(acct) && acct !== readStoredSpaceAccount();
+}
+
+/**
+ * Keeps `ticket` as this tab's pending ticket and reloads, so the next boot
+ * runs the account check before the app touches the identity: the same path
+ * a newer ticket for another account takes today.
+ *
+ * @param {string} ticket
+ */
+export function reloadForSpaceTicket(ticket) {
+  if (!isPlausibleSpaceTicket(ticket)) return;
+  memoryTicket = ticket;
+  writeSessionTicket(ticket);
+  window.location.reload();
 }
 
 const USERNAME_RE = /^[a-z0-9_-]{3,32}$/;
@@ -665,7 +744,11 @@ export function installEmbeddedHistory() {
  * RITUALS_PARENT_ORIGIN) in a frame; a no-op in a normal browser tab.
  * Messages: `{type:"ready"}` once the space is shown, `{type:"title",
  * title}` with the space name, and `{type:"error", reason}` when the page
- * shows a terminal error instead of a space. In a frame they go to
+ * shows a terminal error instead of a space. Train 27 adds
+ * `{type:"joined", device, n?}` once this device holds the Space's text
+ * group, `{type:"join-failed", reason}` from the quiet join page, and
+ * `{type:"error", reason:"join_failed"}` when a normal open could not join
+ * the group (the chat stays; it joins lazily on the first message). In a frame they go to
  * ritualsParentOrigin() (https://rituals.app; a loopback origin on a local
  * stack).
  *
@@ -727,12 +810,28 @@ export function subscribeFrameVisible(listener) {
   return () => window.removeEventListener(FRAME_VISIBLE_EVENT, handler);
 }
 
+let quietJoinHandler = null;
+
+/**
+ * The quiet join page registers here while it is up; `{type:"join", ticket}`
+ * from the parent goes to it. `null` unregisters.
+ *
+ * @param {((ticket: string) => void)|null} handler
+ */
+export function setQuietJoinHandler(handler) {
+  quietJoinHandler = typeof handler === 'function' ? handler : null;
+}
+
 /**
  * Handles one message from the parent. Accepted only from window.parent at
  * ritualsParentOrigin(); anything else is ignored.
  *   {type:"visible", visible:boolean}  the pane was shown or hidden
  *   {type:"escape"}                    Escape pressed in the parent: closes
  *                                      the open menu or dialog as a key would
+ *   {type:"join", ticket}              one more background join for the quiet
+ *                                      join page; answered `joined` or
+ *                                      `join-failed` (`not_quiet` when this
+ *                                      page is not the quiet join page)
  *
  * @param {MessageEvent} event
  * @returns {boolean} true when the message was accepted
@@ -750,6 +849,15 @@ export function handleRitualsParentMessage(event) {
   if (data.type === 'escape') {
     const target = document.activeElement instanceof HTMLElement ? document.activeElement : document.body;
     target?.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', code: 'Escape', bubbles: true, cancelable: true }));
+    return true;
+  }
+  if (data.type === 'join') {
+    if (!isPlausibleSpaceTicket(data.ticket)) return false;
+    if (!quietJoinHandler) {
+      postToRitualsHost({ type: 'join-failed', reason: 'not_quiet' });
+      return true;
+    }
+    quietJoinHandler(data.ticket);
     return true;
   }
   return false;
