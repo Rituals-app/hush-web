@@ -100,6 +100,9 @@ describe("ChannelView direct mode", () => {
     // The channel sidebar (settings, About · Source) stays reachable.
     const menu = screen.getByLabelText("Space menu")
     expect(menu.getAttribute("data-sidebar")).toBe("trigger")
+    // Its hidden text says the same as its label.
+    expect(menu.textContent).toBe("Space menu")
+    expect(screen.queryByText("Toggle Sidebar")).toBeNull()
     const row = container.querySelector("[data-direct-call-row]")
     expect(row?.querySelectorAll("button").length).toBe(2)
   })

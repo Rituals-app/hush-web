@@ -11,7 +11,9 @@ import {
   UsersIcon,
   InboxIcon,
   PhoneIcon,
+  PanelLeftIcon,
 } from "lucide-react"
+import { Button } from "@/components/ui/button.tsx"
 
 import {
   ResizableHandle,
@@ -19,7 +21,7 @@ import {
   ResizablePanelGroup,
 } from "@/components/ui/resizable"
 import { Separator } from "@/components/ui/separator.tsx"
-import { SidebarTrigger } from "@/components/ui/sidebar"
+import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import {
   Popover,
   PopoverContent,
@@ -145,7 +147,7 @@ export function ChannelView({
             className="flex h-11 shrink-0 items-center justify-between px-3 text-muted-foreground"
             data-direct-call-row=""
           >
-            <SidebarTrigger className="shrink-0" aria-label="Space menu" title="Space menu" />
+            <SpaceMenuTrigger />
             {directCall ? (
               <button
                 type="button"
@@ -318,6 +320,30 @@ export function ChannelView({
         />
       ) : null}
     </div>
+  )
+}
+
+/** Rituals fork (train 27): the channel sidebar trigger of a direct
+ *  conversation's narrow row. The same control as the shared SidebarTrigger,
+ *  but its hidden text says "Space menu" like its label (the shared one says
+ *  "Toggle Sidebar" and is left as it is for other screens). */
+function SpaceMenuTrigger() {
+  const { toggleSidebar } = useSidebar()
+  return (
+    <Button
+      type="button"
+      data-sidebar="trigger"
+      data-slot="sidebar-trigger"
+      variant="ghost"
+      size="icon-sm"
+      className="shrink-0"
+      aria-label="Space menu"
+      title="Space menu"
+      onClick={() => toggleSidebar()}
+    >
+      <PanelLeftIcon />
+      <span className="sr-only">Space menu</span>
+    </Button>
   )
 }
 
