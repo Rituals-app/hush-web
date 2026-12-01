@@ -23,7 +23,7 @@ export function VoiceReconnectOverlay({
     <div
       role="status"
       aria-live="polite"
-      className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-black/70 backdrop-blur-sm"
+      className="absolute inset-0 z-10 flex flex-col items-center justify-center gap-4 bg-black/70"
     >
       {isReconnecting && !hasFailed ? (
         <>

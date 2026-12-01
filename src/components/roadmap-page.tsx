@@ -48,7 +48,7 @@ export function RoadmapPage({ onBack }: RoadmapPageProps) {
       ref={scrollRef}
       className="fixed inset-0 overflow-y-auto bg-background"
     >
-      <header className="sticky top-0 z-50 border-b bg-background/80 backdrop-blur-sm">
+      <header className="sticky top-0 z-50 border-b bg-background">
         <div className="mx-auto flex max-w-4xl items-center gap-3 px-6 py-4">
           <Button variant="ghost" size="sm" onClick={onBack}>
             <ArrowLeftIcon />

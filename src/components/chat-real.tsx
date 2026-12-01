@@ -390,7 +390,7 @@ function dragEventHasFiles(event: React.DragEvent): boolean {
 
 function AttachmentDropOverlay() {
   return (
-    <div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-lg border border-dashed border-primary/60 bg-background/85 shadow-lg backdrop-blur-sm">
+    <div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-lg border border-dashed border-primary/60 bg-background/95 shadow-lg">
       <div
         className="flex flex-col items-center gap-2 text-center"
         role="status"

@@ -921,7 +921,7 @@ export function VoiceChannelView({
             title={isFullscreen ? "Exit fullscreen" : "Enter fullscreen"}
             onClick={handleToggleFullscreen}
             className={cn(
-              "absolute bottom-3 right-3 z-20 inline-flex size-10 items-center justify-center rounded-full border bg-background/95 text-foreground backdrop-blur transition-opacity duration-200",
+              "absolute bottom-3 right-3 z-20 inline-flex size-10 items-center justify-center rounded-full border bg-background text-foreground transition-opacity duration-200",
               "hover:bg-muted focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring",
               hideChrome && "pointer-events-none opacity-0"
             )}
@@ -944,7 +944,7 @@ export function VoiceChannelView({
             role="status"
             aria-live="polite"
             className={cn(
-              "absolute left-1/2 top-3 z-30 flex -translate-x-1/2 items-center gap-3 rounded-full border bg-background/95 px-3 py-1.5 text-xs text-foreground shadow-sm backdrop-blur transition-opacity duration-200",
+              "absolute left-1/2 top-3 z-30 flex -translate-x-1/2 items-center gap-3 rounded-full border bg-background px-3 py-1.5 text-xs text-foreground shadow-sm transition-opacity duration-200",
               hideChrome && "pointer-events-none opacity-0"
             )}
           >

@@ -2,7 +2,7 @@
  * Click-to-zoom modal for image / video attachments.
  *
  * Builds on the project's shadcn `Dialog` primitive so the backdrop
- * (subtle dim + backdrop-blur) and entry animation match every other
+ * (flat dim, no blur) and entry animation match every other
  * modal in the app. The shadcn `DialogContent` default cap of
  * `sm:max-w-sm` is overridden via `className` so the dialog can grow
  * to fit the media; chrome (background, ring, padding) is stripped so
