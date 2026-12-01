@@ -10,6 +10,7 @@ import {
   Volume2Icon,
   UsersIcon,
   InboxIcon,
+  PhoneIcon,
 } from "lucide-react"
 
 import {
@@ -77,6 +78,14 @@ interface ChannelViewProps {
    *  home aggregate (favorites) so the surface gets its bespoke icon
    *  while still living inside the shared header shell. */
   headerIcon?: React.ReactNode
+  /** Rituals fork (train 27): a conversation between two friends. No
+   *  channel header (no name, no hash, no members button) and no channel
+   *  sidebar trigger. */
+  direct?: boolean
+  /** In a direct conversation on a narrow screen the channel sidebar (which
+   *  holds the call) is reached only through the header's trigger, so a
+   *  minimal row keeps just this call control. */
+  directCall?: { label: string; onClick: () => void } | null
 }
 
 export function ChannelView({
@@ -94,6 +103,8 @@ export function ChannelView({
   onDirectMessage,
   messageBody,
   headerIcon,
+  direct = false,
+  directCall = null,
 }: ChannelViewProps) {
   const [membersOpen, setMembersOpen] = React.useState(false)
   const [thread, setThread] = React.useState<ThreadParent | null>(null)
@@ -124,6 +135,24 @@ export function ChannelView({
   return (
     <div className="flex h-full min-h-0 w-full">
       <div className="flex h-full min-w-0 flex-1 flex-col">
+      {direct ? (
+        isMobile && directCall ? (
+          <div
+            className="flex h-11 shrink-0 items-center justify-end px-3 text-muted-foreground"
+            data-direct-call-row=""
+          >
+            <button
+              type="button"
+              onClick={directCall.onClick}
+              className="flex size-8 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground"
+              aria-label={directCall.label}
+              title={directCall.label}
+            >
+              <PhoneIcon className="size-4" />
+            </button>
+          </div>
+        ) : null
+      ) : (
       <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
         <SidebarTrigger className="md:hidden shrink-0" />
         <span className="shrink-0">
@@ -198,6 +227,7 @@ export function ChannelView({
           </div>
         ) : null}
       </header>
+      )}
       <div className="min-h-0 flex-1 overflow-hidden">
         {channelKind === "voice" ? (
           <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-background text-muted-foreground">
@@ -268,7 +298,7 @@ export function ChannelView({
         )}
       </div>
       </div>
-      {channelKind !== "home" ? (
+      {channelKind !== "home" && !direct ? (
         <MembersSidebar
           open={membersOpen}
           onOpenChange={setMembersOpen}
