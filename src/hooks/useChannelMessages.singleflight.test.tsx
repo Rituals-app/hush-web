@@ -59,9 +59,10 @@ const setCachedMessage = vi.fn(
 )
 
 vi.mock("./useAuth", () => ({ getDeviceId: () => "device-self" }))
+const encryptForChannel = vi.fn(async () => ({ ciphertext: new Uint8Array([0, 1, 0, 2, 9]) }))
 vi.mock("./useMLS", () => ({
   useMLS: () => ({
-    encryptForChannel: vi.fn(),
+    encryptForChannel,
     decryptFromChannel,
     getCachedMessage,
     setCachedMessage,
@@ -301,6 +302,242 @@ describe("useChannelMessages: one decrypt per message", () => {
   })
 })
 
+describe("useChannelMessages: every path goes through the gate", () => {
+  it("load older shares a decrypt that another load of the same message has under way", async () => {
+    const old = makeRow("Old line")
+    // A full first page, so load older is allowed.
+    const page = Array.from({ length: 50 }, (_, i) => makeRow(`Recent ${i}`))
+    mockGetChannelMessages.mockResolvedValue([...page].reverse())
+    const ws = makeWs()
+    const one = renderHook(() => useChannelMessages(opts(ws)))
+    await waitFor(() => expect(one.result.current.isInitialLoading).toBe(false))
+    expect(one.result.current.hasMoreOlder).toBe(true)
+    expect(decryptFromChannel).toHaveBeenCalledTimes(50)
+
+    // A second view opens the same room; its decrypt of the old line is held.
+    const hold = deferred<void>()
+    fake.hold = hold.promise
+    mockGetChannelMessages.mockResolvedValue([old])
+    const two = renderHook(() => useChannelMessages(opts(ws)))
+    await waitFor(() => expect(channelDecryptsInFlight()).toBe(1))
+
+    // The first view loads older lines meanwhile and reaches the same one.
+    let older!: Promise<void>
+    act(() => {
+      older = one.result.current.loadOlder()
+    })
+    await act(async () => {
+      fake.hold = null
+      hold.resolve()
+      await older
+    })
+    await waitFor(() => expect(two.result.current.isInitialLoading).toBe(false))
+    expect(texts(one.result.current.messages)[0]).toBe("Old line")
+    expect(one.result.current.messages).toHaveLength(51)
+    expect(texts(two.result.current.messages)).toEqual(["Old line"])
+    expect(decryptFromChannel).toHaveBeenCalledTimes(51)
+    expect(channelDecryptsInFlight()).toBe(0)
+  })
+
+  it("reconnect catch-up shares a decrypt that another load of the same message has under way", async () => {
+    const first = makeRow("Before the drop")
+    const missed = makeRow("Sent while offline")
+    mockGetChannelMessages.mockResolvedValue([first])
+    const ws = makeWs()
+    const one = renderHook(() => useChannelMessages(opts(ws)))
+    await waitFor(() => expect(one.result.current.isInitialLoading).toBe(false))
+
+    const hold = deferred<void>()
+    fake.hold = hold.promise
+    mockGetChannelMessages.mockResolvedValue([missed])
+    const two = renderHook(() => useChannelMessages(opts(ws)))
+    await waitFor(() => expect(channelDecryptsInFlight()).toBe(1))
+
+    let catchup!: Promise<void>
+    act(() => {
+      catchup = ws.emit("reconnected", {})
+    })
+    await act(async () => {
+      fake.hold = null
+      hold.resolve()
+      await catchup
+    })
+    await waitFor(() => expect(two.result.current.isInitialLoading).toBe(false))
+    await waitFor(() =>
+      expect(texts(one.result.current.messages)).toEqual(["Before the drop", "Sent while offline"])
+    )
+    expect(texts(two.result.current.messages)).toEqual(["Sent while offline"])
+    expect(decryptFromChannel).toHaveBeenCalledTimes(2)
+    expect(channelDecryptsInFlight()).toBe(0)
+  })
+
+  it("a switch from A to B and back to A in the middle of a load decrypts each line once", async () => {
+    const a = makeRow("Line in A")
+    const b = { ...makeRow("Line in B"), channelId: "ch-2" }
+    mockGetChannelMessages.mockImplementation(
+      async (_t: string, _s: string, channelId: string) => (channelId === "ch-1" ? [a] : [b])
+    )
+    const hold = deferred<void>()
+    fake.hold = hold.promise
+    const ws = makeWs()
+    const { result, rerender } = renderHook(
+      ({ channelId }: { channelId: string }) => useChannelMessages(opts(ws, { channelId })),
+      { initialProps: { channelId: "ch-1" } }
+    )
+    await waitFor(() => expect(channelDecryptsInFlight()).toBe(1))
+    rerender({ channelId: "ch-2" })
+    await waitFor(() => expect(channelDecryptsInFlight()).toBe(2))
+    rerender({ channelId: "ch-1" })
+    await waitFor(() => expect(mockGetChannelMessages).toHaveBeenCalledTimes(3))
+    await act(async () => {
+      fake.hold = null
+      hold.resolve()
+    })
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false))
+    expect(texts(result.current.messages)).toEqual(["Line in A"])
+    expect(decryptFromChannel).toHaveBeenCalledTimes(2)
+    expect(channelDecryptsInFlight()).toBe(0)
+  })
+})
+
+describe("useChannelMessages: rows the history page does not own", () => {
+  it("keeps this device's own send made during the first load, and the ack then confirms it", async () => {
+    const old = { ...makeRow("Old line"), channelId: "ch-send-1" }
+    const fetch = deferred<unknown[]>()
+    mockGetChannelMessages.mockReturnValue(fetch.promise)
+    const ws = makeWs()
+    const { result } = renderHook(() =>
+      useChannelMessages(opts(ws, { channelId: "ch-send-1" }))
+    )
+    await act(async () => {
+      await result.current.send({ v: 1, text: "Mine" })
+    })
+    const tempId = result.current.messages.find((m) => m.pending)?.id
+    expect(tempId).toMatch(/^temp-/)
+    await act(async () => {
+      fetch.resolve([old])
+    })
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false))
+    expect(texts(result.current.messages)).toEqual(["Old line", "Mine"])
+    expect(result.current.messages[1].id).toBe(tempId)
+
+    await act(async () => {
+      await ws.emit("message.send.ack", {
+        channel_id: "ch-send-1",
+        local_id: tempId,
+        id: "real-1",
+        timestamp: new Date().toISOString(),
+      })
+    })
+    expect(result.current.messages.map((m) => m.id)).toEqual([old.id, "real-1"])
+    expect(result.current.messages[1].pending).toBe(false)
+  })
+
+  it("an ack that lands after the page already holds the stored line leaves one row", async () => {
+    const fetch = deferred<unknown[]>()
+    mockGetChannelMessages.mockReturnValue(fetch.promise)
+    const ws = makeWs()
+    const { result } = renderHook(() =>
+      useChannelMessages(opts(ws, { channelId: "ch-send-2" }))
+    )
+    await act(async () => {
+      await result.current.send({ v: 1, text: "Mine again" })
+    })
+    const tempId = result.current.messages.find((m) => m.pending)?.id
+    // The stored copy of that send, as the server returns it (read from this
+    // device's pending send, so no group decrypt).
+    const stored = {
+      ...makeRow("unused"),
+      id: "real-2",
+      channelId: "ch-send-2",
+      senderId: "user-self",
+      timestamp: new Date().toISOString(),
+    }
+    await act(async () => {
+      fetch.resolve([stored])
+    })
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false))
+    await act(async () => {
+      await ws.emit("message.send.ack", {
+        channel_id: "ch-send-2",
+        local_id: tempId,
+        id: "real-2",
+        timestamp: stored.timestamp,
+      })
+    })
+    expect(result.current.messages.map((m) => m.id)).toEqual(["real-2"])
+    expect(texts(result.current.messages)).toEqual(["Mine again"])
+    expect(decryptFromChannel).not.toHaveBeenCalled()
+  })
+
+  it("a change of signed-in user never keeps the earlier user's drawn line", async () => {
+    const row = makeRow("For the first user only")
+    mockGetChannelMessages.mockResolvedValue([row])
+    const ws = makeWs()
+    const { result, rerender } = renderHook(
+      ({ user }: { user: string }) => useChannelMessages(opts(ws, { currentUserId: user })),
+      { initialProps: { user: "user-self" } }
+    )
+    await waitFor(() => expect(texts(result.current.messages)).toEqual(["For the first user only"]))
+
+    // The second user's store has no copy and cannot read the line.
+    fake.cache.clear()
+    fake.unreadable.add(ctKey(Uint8Array.from(atob(row.ciphertext), (c) => c.charCodeAt(0))))
+    rerender({ user: "user-other" })
+    await waitFor(() => expect(decryptFromChannel).toHaveBeenCalledTimes(2))
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false))
+    expect(texts(result.current.messages)).toEqual([null])
+  })
+})
+
+describe("useChannelMessages: live lines and the plaintext cache", () => {
+  function liveOf(row: ReturnType<typeof makeRow>) {
+    return {
+      channel_id: "ch-1",
+      id: row.id,
+      ciphertext: row.ciphertext,
+      sender_id: row.senderId,
+      sender_device_id: "device-friend",
+      timestamp: row.timestamp,
+    }
+  }
+
+  it("a live line goes to the group without a cache read first", async () => {
+    mockGetChannelMessages.mockResolvedValue([])
+    const ws = makeWs()
+    const { result } = renderHook(() => useChannelMessages(opts(ws)))
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false))
+    const row = makeRow("Live")
+    await act(async () => {
+      await ws.emit("message.new", liveOf(row))
+    })
+    expect(texts(result.current.messages)).toEqual(["Live"])
+    expect(getCachedMessage).not.toHaveBeenCalled()
+    expect(decryptFromChannel).toHaveBeenCalledTimes(1)
+  })
+
+  it("a line whose key another reader on this device used first is drawn from the cache", async () => {
+    mockGetChannelMessages.mockResolvedValue([])
+    const ws = makeWs()
+    const { result } = renderHook(() => useChannelMessages(opts(ws)))
+    await waitFor(() => expect(result.current.isInitialLoading).toBe(false))
+    const row = makeRow("Read by the link export first")
+    // The other reader used the key and wrote the cache.
+    fake.used.add(ctKey(Uint8Array.from(atob(row.ciphertext), (c) => c.charCodeAt(0))))
+    fake.cache.set(row.id, {
+      content: JSON.stringify({ v: 1, text: "Read by the link export first" }),
+      senderId: row.senderId,
+      timestamp: Date.parse(row.timestamp),
+    })
+    await act(async () => {
+      await ws.emit("message.new", liveOf(row))
+    })
+    expect(texts(result.current.messages)).toEqual(["Read by the link export first"])
+    expect(decryptFromChannel).toHaveBeenCalledTimes(1)
+    expect(getCachedMessage).toHaveBeenCalledTimes(1)
+  })
+})
+
 describe("mergeHistoryPage", () => {
   const drawn: ChatMessage = {
     id: "x",
@@ -323,5 +560,14 @@ describe("mergeHistoryPage", () => {
     const live: ChatMessage = { ...drawn, id: "live", timestamp: 2 }
     const stale: ChatMessage = { ...drawn, id: "other-channel", timestamp: 3 }
     expect(mergeHistoryPage([stale, live], [drawn], new Set(["live"]))).toEqual([drawn, live])
+  })
+
+  it("keeps this device's pending send made during the load", () => {
+    const mine: ChatMessage = { ...drawn, id: "temp-1", timestamp: 2, pending: true }
+    const earlierSend: ChatMessage = { ...drawn, id: "temp-0", timestamp: 3, failed: true }
+    expect(mergeHistoryPage([earlierSend, mine], [drawn], new Set(["temp-1"]))).toEqual([
+      drawn,
+      mine,
+    ])
   })
 })

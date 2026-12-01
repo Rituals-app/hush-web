@@ -277,7 +277,8 @@ export function mergeCatchupMessages(
  *   earlier placeholder.
  * - A row in the list that the page lacks is kept only when its id is in
  *   `arrivedDuringLoad` (a live line or an ack that landed while this page
- *   loaded, after the server answered). Everything else in `prev` belongs to
+ *   loaded, after the server answered, or this device's own send made during
+ *   the load, by its temp id). Everything else in `prev` belongs to
  *   an earlier open and is dropped, as before.
  */
 export function mergeHistoryPage(
@@ -363,6 +364,21 @@ interface DecryptRowOptions {
    *  pending send. A live arrival knows its device (own echoes are handled
    *  before), so it never takes a pending send. Default true. */
   matchPendingSend?: boolean
+  /** Look in the plaintext cache before decrypting. A live arrival passes
+   *  false, so it reaches the channel's MLS mutex in arrival order, as it
+   *  did before train 27; it still looks in the cache after a failed
+   *  decrypt. Default true. */
+  cacheFirst?: boolean
+}
+
+function rowFromCache(row: ApiMessageRow, cached: CachedMessage): ChatMessage {
+  return {
+    id: row.id,
+    sender: cached.senderId ?? row.senderId,
+    envelope: decodePlaintext(cached.content, true),
+    decryptionFailed: false,
+    timestamp: cached.timestamp,
+  }
 }
 
 async function decryptMessageRow(
@@ -372,20 +388,15 @@ async function decryptMessageRow(
   options: DecryptRowOptions = {}
 ): Promise<ChatMessage> {
   const matchPendingSend = options.matchPendingSend ?? true
+  const cacheFirst = options.cacheFirst ?? true
   const ts =
     typeof row.timestamp === "number"
       ? row.timestamp
       : new Date(row.timestamp).getTime()
 
-  const cached = await deps.getCachedMessage?.(row.id)
-  if (cached) {
-    return {
-      id: row.id,
-      sender: cached.senderId ?? row.senderId,
-      envelope: decodePlaintext(cached.content, true),
-      decryptionFailed: false,
-      timestamp: cached.timestamp,
-    }
+  if (cacheFirst) {
+    const cached = await deps.getCachedMessage?.(row.id)
+    if (cached) return rowFromCache(row, cached)
   }
 
   if (matchPendingSend && row.senderId === currentUserId) {
@@ -445,6 +456,12 @@ async function decryptMessageRow(
       timestamp: ts,
     }
   } catch (err) {
+    // Rituals fork (train 27): a message key can be used once. When another
+    // reader on this device (a second tab, or the device-link export) used
+    // it first, that reader wrote the plaintext cache, so look there before
+    // drawing the placeholder.
+    const cached = await deps.getCachedMessage?.(row.id)
+    if (cached) return rowFromCache(row, cached)
     console.warn(
       "[useChannelMessages] decrypt failed",
       row.id,
@@ -514,6 +531,7 @@ export function useChannelMessages(
 
   const knownMessageIdsRef = React.useRef<Set<string>>(new Set())
   const loadedChannelRef = React.useRef<string | null>(channelId)
+  const loadedUserRef = React.useRef<string>(currentUserId)
   const lastAckedIdRef = React.useRef<string | null>(null)
   const latestBackendTsRef = React.useRef<number | null>(null)
   // Per-send watchdog timers keyed by the optimistic row's temp id.
@@ -597,6 +615,12 @@ export function useChannelMessages(
     // that landed while this page loaded.
     const known = new Set<string>()
     knownMessageIdsRef.current = known
+    // Rituals fork (train 27): the history merge keeps an earlier drawn row
+    // by message id. Rows drawn for another signed-in user never take part.
+    if (loadedUserRef.current !== currentUserId) {
+      loadedUserRef.current = currentUserId
+      setMessages([])
+    }
     scrollRestoreRef.current = null
     lastAckedIdRef.current = null
     latestBackendTsRef.current = null
@@ -808,10 +832,11 @@ export function useChannelMessages(
 
       // Rituals fork (train 27): the same single-flight gate as the history
       // load, so a line that arrives while a load of the same message runs
-      // is decrypted once and both get the same row. The row path also
-      // looks in the plaintext cache first and rejects non-private wire
-      // messages without decrypting, as this handler did; it writes the
-      // cache under the same rule (a valid v1 envelope only).
+      // is decrypted once and both get the same row. The row path rejects
+      // non-private wire messages without decrypting, as this handler did,
+      // and writes the cache under the same rule (a valid v1 envelope only).
+      // It reads the cache only after a failed decrypt, so live lines reach
+      // the MLS mutex in the order they arrived.
       let msg: ChatMessage = {
         id,
         sender: senderId,
@@ -831,7 +856,7 @@ export function useChannelMessages(
             },
             { id, channelId, senderId, ciphertext, timestamp: ts },
             decryptDepsRef.current,
-            { matchPendingSend: false }
+            { matchPendingSend: false, cacheFirst: false }
           )
           msg = { ...row, id }
         } catch (err) {
@@ -911,13 +936,19 @@ export function useChannelMessages(
         latestBackendTsRef.current = ts
       }
 
-      setMessages((prev) =>
-        prev.map((m) =>
+      setMessages((prev) => {
+        // Rituals fork (train 27): the history page may already hold the
+        // stored row (read from this device's pending send). One id is one
+        // row, so the optimistic copy goes.
+        if (prev.some((m) => m.id === realId)) {
+          return prev.filter((m) => m.id !== localId)
+        }
+        return prev.map((m) =>
           m.id === localId
             ? { ...m, id: realId, pending: false, failed: false, timestamp: ts }
             : m
         )
-      )
+      })
 
       const pending = pendingEnvelopeByLocalIdRef.current.get(localId)
       if (pending) {
@@ -1106,6 +1137,9 @@ export function useChannelMessages(
         pending: true,
         failed: false,
       }
+      // Rituals fork (train 27): a send made while the history page loads
+      // is a row of this load, so the page merge keeps it.
+      knownMessageIdsRef.current.add(tempId)
       setMessages((prev) => [...prev, optimistic])
       setIsSending(true)
       const pendingEntry = {
