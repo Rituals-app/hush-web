@@ -53,16 +53,23 @@ function getTabId() {
  * its own, so two near-simultaneous entries settle on the newer one rather
  * than blocking each other.
  *
- * @param {{ preferThisTab?: boolean }} [options]
+ * Rituals fork: `closeWhenReplaced` (a Space that Rituals opened in a tab of
+ * its own, as Safari does) asks the browser to close this tab when a newer
+ * tab takes the session, so tapping one conversation after another does not
+ * leave a row of dead tabs. A browser that refuses (the tab was not opened
+ * by script) keeps the blocked view, as before.
+ *
+ * @param {{ preferThisTab?: boolean, closeWhenReplaced?: boolean }} [options]
  * @returns {{ isBlockedTab: boolean, takeOver: () => void }}
  */
-export function useSingleTab({ preferThisTab = false } = {}) {
+export function useSingleTab({ preferThisTab = false, closeWhenReplaced = false } = {}) {
   const [isBlockedTab, setIsBlockedTab] = useState(false);
   const channelRef = useRef(null);
   const isPrimaryRef = useRef(false);
   const tabIdRef = useRef(getTabId());
   const takeoverAtRef = useRef(0);
   const preferThisTabRef = useRef(preferThisTab);
+  const closeWhenReplacedRef = useRef(closeWhenReplaced);
 
   useEffect(() => {
     let channel;
@@ -111,6 +118,13 @@ export function useSingleTab({ preferThisTab = false } = {}) {
         takeoverAtRef.current = 0;
         isPrimaryRef.current = false;
         setIsBlockedTab(true);
+        if (closeWhenReplacedRef.current) {
+          try {
+            window.close();
+          } catch {
+            // The blocked view stays.
+          }
+        }
       }
     };
 

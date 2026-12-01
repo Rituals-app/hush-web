@@ -11,7 +11,7 @@ import { DesktopWindowFloorSync } from './components/desktop/DesktopWindowFloorS
 import { useSingleTab } from './hooks/useSingleTab';
 import { useDesktopShell } from './hooks/useDesktopShell';
 import { buildGuildRouteRef } from './lib/slugify';
-import { hasPendingQuietJoin, hasPendingSpaceEntry, postToRitualsHost } from './lib/ritualsSpace';
+import { hasPendingQuietJoin, hasPendingSpaceEntry, isEmbedded, postToRitualsHost } from './lib/ritualsSpace';
 import { Toaster } from './components/ui/sonner';
 import { UpdateRequiredDialog } from './components/UpdateRequiredDialog';
 import { ChunkErrorBoundary } from './components/ChunkErrorBoundary.jsx';
@@ -224,7 +224,10 @@ export default function App() {
   // The favicon is the Rituals mark SVG, which follows the OS appearance by
   // itself, so upstream's favicon theme sync is gone.
   const [preferThisTab] = useState(() => hasPendingSpaceEntry());
-  const { isBlockedTab, takeOver } = useSingleTab({ preferThisTab });
+  // Train 28: a Space that Rituals opened in a tab of its own (not the pane's
+  // frame, not the app's web view) closes when a newer Space tab replaces it.
+  const [closeWhenReplaced] = useState(() => preferThisTab && !isEmbedded());
+  const { isBlockedTab, takeOver } = useSingleTab({ preferThisTab, closeWhenReplaced });
   // Train 27: the hidden quiet join page never takes the session over; when
   // another Space tab holds it, the host hears why nothing was joined.
   const [quietEntry] = useState(() => hasPendingQuietJoin());
