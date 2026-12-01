@@ -10,7 +10,10 @@ import {
   Volume2Icon,
   UsersIcon,
   InboxIcon,
+  PhoneIcon,
+  PanelLeftIcon,
 } from "lucide-react"
+import { Button } from "@/components/ui/button.tsx"
 
 import {
   ResizableHandle,
@@ -18,7 +21,7 @@ import {
   ResizablePanelGroup,
 } from "@/components/ui/resizable"
 import { Separator } from "@/components/ui/separator.tsx"
-import { SidebarTrigger } from "@/components/ui/sidebar"
+import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar"
 import {
   Popover,
   PopoverContent,
@@ -77,6 +80,15 @@ interface ChannelViewProps {
    *  home aggregate (favorites) so the surface gets its bespoke icon
    *  while still living inside the shared header shell. */
   headerIcon?: React.ReactNode
+  /** Rituals fork (train 27): a conversation between two friends. No
+   *  channel header (no name, no hash, no members button). On a wide screen
+   *  the channel sidebar is always shown, so nothing replaces the header. */
+  direct?: boolean
+  /** In a direct conversation on a narrow screen the channel sidebar (which
+   *  holds the call, settings and the About · Source notice) is reached only
+   *  through the header's trigger, so a minimal row keeps a "Space menu"
+   *  control and, with a voice channel, this call control. */
+  directCall?: { label: string; onClick: () => void } | null
 }
 
 export function ChannelView({
@@ -94,6 +106,8 @@ export function ChannelView({
   onDirectMessage,
   messageBody,
   headerIcon,
+  direct = false,
+  directCall = null,
 }: ChannelViewProps) {
   const [membersOpen, setMembersOpen] = React.useState(false)
   const [thread, setThread] = React.useState<ThreadParent | null>(null)
@@ -124,6 +138,30 @@ export function ChannelView({
   return (
     <div className="flex h-full min-h-0 w-full">
       <div className="flex h-full min-w-0 flex-1 flex-col">
+      {direct ? (
+        isMobile ? (
+          // On a narrow screen the channel sidebar (Space settings, the
+          // About · Source notice, the voice channel) opens only from here:
+          // a menu control and, when the Space has a voice channel, the call.
+          <div
+            className="flex h-11 shrink-0 items-center justify-between px-3 text-muted-foreground"
+            data-direct-call-row=""
+          >
+            <SpaceMenuTrigger />
+            {directCall ? (
+              <button
+                type="button"
+                onClick={directCall.onClick}
+                className="flex size-8 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground"
+                aria-label={directCall.label}
+                title={directCall.label}
+              >
+                <PhoneIcon className="size-4" />
+              </button>
+            ) : null}
+          </div>
+        ) : null
+      ) : (
       <header className="flex h-14 shrink-0 items-center gap-2 border-b px-4">
         <SidebarTrigger className="md:hidden shrink-0" />
         <span className="shrink-0">
@@ -198,6 +236,7 @@ export function ChannelView({
           </div>
         ) : null}
       </header>
+      )}
       <div className="min-h-0 flex-1 overflow-hidden">
         {channelKind === "voice" ? (
           <div className="flex h-full w-full flex-col items-center justify-center gap-3 bg-background text-muted-foreground">
@@ -268,7 +307,7 @@ export function ChannelView({
         )}
       </div>
       </div>
-      {channelKind !== "home" ? (
+      {channelKind !== "home" && !direct ? (
         <MembersSidebar
           open={membersOpen}
           onOpenChange={setMembersOpen}
@@ -281,6 +320,30 @@ export function ChannelView({
         />
       ) : null}
     </div>
+  )
+}
+
+/** Rituals fork (train 27): the channel sidebar trigger of a direct
+ *  conversation's narrow row. The same control as the shared SidebarTrigger,
+ *  but its hidden text says "Space menu" like its label (the shared one says
+ *  "Toggle Sidebar" and is left as it is for other screens). */
+function SpaceMenuTrigger() {
+  const { toggleSidebar } = useSidebar()
+  return (
+    <Button
+      type="button"
+      data-sidebar="trigger"
+      data-slot="sidebar-trigger"
+      variant="ghost"
+      size="icon-sm"
+      className="shrink-0"
+      aria-label="Space menu"
+      title="Space menu"
+      onClick={() => toggleSidebar()}
+    >
+      <PanelLeftIcon />
+      <span className="sr-only">Space menu</span>
+    </Button>
   )
 }
 

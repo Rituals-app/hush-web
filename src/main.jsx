@@ -1,6 +1,13 @@
 // Rituals fork: must stay the first import (strips `/space#t=` at once).
 import './lib/ritualsSpaceBoot.js';
-import { ensureSpaceAccount, isFramed, postToRitualsParent, readSpaceTicket } from './lib/ritualsSpace';
+import {
+  ensureSpaceAccount,
+  isFramed,
+  isQuietSpaceTicket,
+  postToRitualsHost,
+  postToRitualsParent,
+  readSpaceTicket,
+} from './lib/ritualsSpace';
 import { checkFrameStorage } from './lib/ritualsSpaceProbe';
 import { isFrameHostTopLevel, pageInstanceOrigin } from './lib/ritualsSpaceInstance';
 import { activateWaitingBuild, applyWaitingBuildAtStart, controllerChangedSinceBoot } from './lib/quietUpdate';
@@ -120,6 +127,13 @@ async function recoverFromFailedLoad(framed) {
   showNotice('This Space could not load. Check your connection, then try again.', retryButton(), framed);
 }
 
+// The hidden quiet join page (train 27) shows no notice to anyone: a failure
+// before the app runs is answered to the host, which then stops waiting. Such
+// a ticket is only kept inside the Rituals host (src/lib/ritualsSpace.js).
+function answerQuietJoin(reason) {
+  postToRitualsHost({ type: 'join-failed', reason });
+}
+
 async function boot() {
   if (isFrameHostTopLevel()) {
     showOpenInRituals();
@@ -130,11 +144,16 @@ async function boot() {
   // (src/lib/quietUpdate.ts). The pending ticket survives in sessionStorage.
   if (RELOADING.has(await applyWaitingBuildAtStart())) return;
   const ticket = readSpaceTicket();
+  const quietJoin = isQuietSpaceTicket(ticket);
   // Before any identity work (the account check may clear storage). The
   // frame boots whatever the partitioning; only unusable storage stops it.
   if (isFramed()) {
     const storage = await checkFrameStorage().catch(() => ({ usable: false, reason: 'indexeddb_unavailable' }));
     if (!storage.usable) {
+      if (quietJoin) {
+        answerQuietJoin('unavailable');
+        return;
+      }
       showStorageUnavailable(ticket, storage.reason);
       return;
     }
@@ -142,6 +161,10 @@ async function boot() {
   try {
     await ensureSpaceAccount(ticket);
   } catch {
+    if (quietJoin) {
+      answerQuietJoin('other_tab');
+      return;
+    }
     showSwitchBlocked();
     return;
   }
@@ -151,6 +174,12 @@ async function boot() {
   try {
     await import('./appMain.jsx');
   } catch (error) {
+    if (quietJoin) {
+      // A newer build may load on the next start; this page answers now.
+      answerQuietJoin('unavailable');
+      if (!isChunkLoadError(error)) console.error(error);
+      return;
+    }
     const framed = isFramed();
     // A pane state: the parent shows the frame at once.
     if (framed) postToRitualsParent({ type: 'busy' });

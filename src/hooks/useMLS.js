@@ -207,18 +207,21 @@ export function useMLS({ getStore, getHistoryStore, getToken, channelId, baseUrl
    * first encrypt or decrypt. Without it, the first message in a new space is
    * encrypted before anyone else present has joined, so none of them can read
    * it. Best effort: errors are swallowed and the lazy path stays as fallback.
-   * @returns {Promise<void>}
+   * Train 27: resolves true when this device holds the group afterwards (its
+   * epoch is stored), false otherwise, so the open can tell the Rituals host.
+   * @returns {Promise<boolean>}
    */
   async function ensureChannelGroup() {
-    if (!channelId) return;
+    if (!channelId) return false;
     let deps;
     try {
       deps = await buildDeps();
-      if (!deps.credential) return;
-      await withChannelMLSMutex(textChannelKey(channelId), async () => {
+      if (!deps.credential) return false;
+      return await withChannelMLSMutex(textChannelKey(channelId), async () => {
         const epoch = await mlsStore.getGroupEpoch(deps.db, channelId);
         if (epoch == null) await mlsGroup.joinOrCreateChannelGroup(deps, channelId);
         else await mlsGroup.catchupCommits(deps, channelId);
+        return (await mlsStore.getGroupEpoch(deps.db, channelId)) != null;
       });
     } catch (err) {
       // Rituals fork (D19d): the server refused this channel (removed from the
@@ -230,6 +233,7 @@ export function useMLS({ getStore, getHistoryStore, getToken, channelId, baseUrl
         channelId,
         reason: err instanceof Error ? err.message : String(err),
       });
+      return false;
     }
   }
 

@@ -22,6 +22,7 @@ import * as React from "react"
 import * as api from "@/lib/api"
 import { getDeviceId } from "@/hooks/useAuth"
 import { useMLS } from "@/hooks/useMLS"
+import { reportSpaceChannelGroup } from "@/lib/ritualsSpaceJoin"
 import {
   MAX_ENVELOPE_BYTES,
   decodeEnvelopeV1FromString,
@@ -266,28 +267,139 @@ export function mergeCatchupMessages(
   return merged
 }
 
+/**
+ * Rituals fork (train 27): merge one history page into the list. Exported
+ * for tests.
+ *
+ * - The page is the order of record. A row of the page that failed to
+ *   decrypt never replaces a drawn plaintext already in the list for the same
+ *   message id (the earlier read wins); a page row that reads now replaces an
+ *   earlier placeholder.
+ * - A row in the list that the page lacks is kept only when its id is in
+ *   `arrivedDuringLoad` (a live line or an ack that landed while this page
+ *   loaded, after the server answered, or this device's own send made during
+ *   the load, by its temp id). Everything else in `prev` belongs to
+ *   an earlier open and is dropped, as before.
+ */
+export function mergeHistoryPage(
+  prev: ChatMessage[],
+  page: ChatMessage[],
+  arrivedDuringLoad: ReadonlySet<string>
+): ChatMessage[] {
+  const prevById = new Map<string, ChatMessage>()
+  for (const m of prev) prevById.set(m.id, m)
+  const pageIds = new Set<string>()
+  const merged = page.map((m) => {
+    pageIds.add(m.id)
+    const earlier = prevById.get(m.id)
+    if (m.decryptionFailed && earlier && !earlier.decryptionFailed && earlier.envelope) {
+      return earlier
+    }
+    return m
+  })
+  const live = prev.filter(
+    (m) => !pageIds.has(m.id) && arrivedDuringLoad.has(m.id)
+  )
+  return live.length > 0 ? mergeCatchupMessages(merged, live) : merged
+}
+
+/**
+ * Rituals fork (train 27): single-flight decrypt.
+ *
+ * An MLS message key can be used once: a second `processMessage` of the same
+ * ciphertext fails with `SecretTreeError(SecretReuseError)`. Every path that
+ * turns a channel message into a row (history load, live arrival, load older,
+ * reconnect catch-up, a second instance of this hook) goes through this gate.
+ * A caller that finds a decrypt of the same message under way awaits that one
+ * and gets the same row. The entry is removed when it settles, after the
+ * plaintext cache write inside `decryptMessageRow`, so a later caller finds
+ * the cache (or, after a genuine failure, may try again).
+ *
+ * The key holds the instance, the signed-in user, the Space and the channel
+ * as well as the message id, so no other channel or Space can read a result.
+ */
+const _decryptFlights = new Map<string, Promise<ChatMessage>>()
+
+interface DecryptScope {
+  baseUrl: string
+  userId: string
+  serverId: string
+  channelId: string
+}
+
+/** Decrypts under way right now. Exported for tests. */
+export function channelDecryptsInFlight(): number {
+  return _decryptFlights.size
+}
+
+function decryptMessageRowOnce(
+  scope: DecryptScope,
+  row: ApiMessageRow,
+  deps: DecryptDeps,
+  options: DecryptRowOptions = {}
+): Promise<ChatMessage> {
+  const key = JSON.stringify([
+    scope.baseUrl,
+    scope.userId,
+    scope.serverId,
+    scope.channelId,
+    row.id,
+  ])
+  const running = _decryptFlights.get(key)
+  if (running) return running
+  const flight: Promise<ChatMessage> = decryptMessageRow(
+    row,
+    scope.userId,
+    deps,
+    options
+  ).finally(() => {
+    if (_decryptFlights.get(key) === flight) _decryptFlights.delete(key)
+  })
+  _decryptFlights.set(key, flight)
+  return flight
+}
+
+interface DecryptRowOptions {
+  /** History rows carry no device id, so an own row may be this device's
+   *  pending send. A live arrival knows its device (own echoes are handled
+   *  before), so it never takes a pending send. Default true. */
+  matchPendingSend?: boolean
+  /** Look in the plaintext cache before decrypting. A live arrival passes
+   *  false, so it reaches the channel's MLS mutex in arrival order, as it
+   *  did before train 27; it still looks in the cache after a failed
+   *  decrypt. Default true. */
+  cacheFirst?: boolean
+}
+
+function rowFromCache(row: ApiMessageRow, cached: CachedMessage): ChatMessage {
+  return {
+    id: row.id,
+    sender: cached.senderId ?? row.senderId,
+    envelope: decodePlaintext(cached.content, true),
+    decryptionFailed: false,
+    timestamp: cached.timestamp,
+  }
+}
+
 async function decryptMessageRow(
   row: ApiMessageRow,
   currentUserId: string,
-  deps: DecryptDeps
+  deps: DecryptDeps,
+  options: DecryptRowOptions = {}
 ): Promise<ChatMessage> {
+  const matchPendingSend = options.matchPendingSend ?? true
+  const cacheFirst = options.cacheFirst ?? true
   const ts =
     typeof row.timestamp === "number"
       ? row.timestamp
       : new Date(row.timestamp).getTime()
 
-  const cached = await deps.getCachedMessage?.(row.id)
-  if (cached) {
-    return {
-      id: row.id,
-      sender: cached.senderId ?? row.senderId,
-      envelope: decodePlaintext(cached.content, true),
-      decryptionFailed: false,
-      timestamp: cached.timestamp,
-    }
+  if (cacheFirst) {
+    const cached = await deps.getCachedMessage?.(row.id)
+    if (cached) return rowFromCache(row, cached)
   }
 
-  if (row.senderId === currentUserId) {
+  if (matchPendingSend && row.senderId === currentUserId) {
     const pending = consumePendingSend(row.channelId, row.senderId, ts)
     if (pending !== null) {
       await cacheLocalEnvelope(deps, row.id, {
@@ -344,6 +456,12 @@ async function decryptMessageRow(
       timestamp: ts,
     }
   } catch (err) {
+    // Rituals fork (train 27): a message key can be used once. When another
+    // reader on this device (a second tab, or the device-link export) used
+    // it first, that reader wrote the plaintext cache, so look there before
+    // drawing the placeholder.
+    const cached = await deps.getCachedMessage?.(row.id)
+    if (cached) return rowFromCache(row, cached)
     console.warn(
       "[useChannelMessages] decrypt failed",
       row.id,
@@ -413,6 +531,7 @@ export function useChannelMessages(
 
   const knownMessageIdsRef = React.useRef<Set<string>>(new Set())
   const loadedChannelRef = React.useRef<string | null>(channelId)
+  const loadedUserRef = React.useRef<string>(currentUserId)
   const lastAckedIdRef = React.useRef<string | null>(null)
   const latestBackendTsRef = React.useRef<number | null>(null)
   // Per-send watchdog timers keyed by the optimistic row's temp id.
@@ -451,7 +570,7 @@ export function useChannelMessages(
     channelId: channelId ?? undefined,
     baseUrl,
   }) as {
-    ensureChannelGroup?: () => Promise<void>
+    ensureChannelGroup?: () => Promise<boolean | void>
     encryptForChannel: (plaintext: string) => Promise<{ ciphertext: Uint8Array }>
     decryptFromChannel: (bytes: Uint8Array) => Promise<string>
     getCachedMessage?: (id: string) => Promise<CachedMessage | null>
@@ -462,9 +581,15 @@ export function useChannelMessages(
   // ensureChannelGroup), so everyone present can read the first message.
   const ensureChannelGroupRef = React.useRef(mls.ensureChannelGroup)
   ensureChannelGroupRef.current = mls.ensureChannelGroup
+  // Train 27: an open from Rituals hears the result once (joined or the
+  // page's error message), through reportSpaceChannelGroup.
   React.useEffect(() => {
     if (!channelId || !serverId || !currentUserId) return
-    void ensureChannelGroupRef.current?.()
+    const ensure = ensureChannelGroupRef.current
+    if (!ensure) return
+    void Promise.resolve(ensure())
+      .then((ok) => reportSpaceChannelGroup({ serverId, channelId, ok: ok === true }))
+      .catch(() => reportSpaceChannelGroup({ serverId, channelId, ok: false }))
   }, [channelId, serverId, currentUserId])
 
   const decryptDepsRef = React.useRef<DecryptDeps>({
@@ -485,11 +610,32 @@ export function useChannelMessages(
     const token = getTokenRef.current?.()
     if (!token) return
 
-    knownMessageIdsRef.current = new Set()
+    // This load's set of known ids. The live, ack and catch-up handlers add
+    // to it through the ref; the merge below reads it to keep a live line
+    // that landed while this page loaded.
+    const known = new Set<string>()
+    knownMessageIdsRef.current = known
+    // Rituals fork (train 27): the history merge keeps an earlier drawn row
+    // by message id. Rows drawn for another signed-in user never take part.
+    if (loadedUserRef.current !== currentUserId) {
+      loadedUserRef.current = currentUserId
+      setMessages([])
+    }
     scrollRestoreRef.current = null
     lastAckedIdRef.current = null
     latestBackendTsRef.current = null
+    const scope: DecryptScope = {
+      baseUrl,
+      userId: currentUserId,
+      serverId,
+      channelId,
+    }
 
+    // Rituals fork (train 27): a cancelled load (a channel switch, or the
+    // first of React.StrictMode's two development runs of this effect) stops
+    // at its next step instead of decrypting rows it will throw away. A
+    // decrypt it already started finishes in the single-flight gate, and the
+    // load that replaced it shares that result.
     let cancelled = false
     const loadHistory = async () => {
       try {
@@ -500,13 +646,17 @@ export function useChannelMessages(
           { limit: CHANNEL_MESSAGES_PAGE_LIMIT },
           baseUrl
         )
+        if (cancelled) return
+        // Known before decrypting, so a live copy of a row this page holds
+        // is not decrypted a second time by the realtime handler.
+        for (const row of list) known.add(row.id)
         const decrypted: ChatMessage[] = []
         for (let i = list.length - 1; i >= 0; i--) {
           const row = list[i]
           decrypted.push(
-            await decryptMessageRow(row, currentUserId, decryptDepsRef.current)
+            await decryptMessageRowOnce(scope, row, decryptDepsRef.current)
           )
-          knownMessageIdsRef.current.add(row.id)
+          if (cancelled) return
           // Yield every 5 rows so the browser can paint and run input
           // handlers during a long history load. MLS WASM decrypt
           // serialised on the main thread can otherwise lock the UI
@@ -520,10 +670,13 @@ export function useChannelMessages(
         }
         if (cancelled) return
         loadedChannelRef.current = channelId
-        setMessages(decrypted)
+        setMessages((prev) => mergeHistoryPage(prev, decrypted, known))
         setHasMoreOlder(list.length >= CHANNEL_MESSAGES_PAGE_LIMIT)
         if (decrypted.length > 0) {
-          latestBackendTsRef.current = decrypted[decrypted.length - 1].timestamp
+          const newest = decrypted[decrypted.length - 1].timestamp
+          if (newest > (latestBackendTsRef.current ?? 0)) {
+            latestBackendTsRef.current = newest
+          }
         }
         if (markReadEnabledRef.current && wsClientRef.current?.isConnected()) {
           for (let i = decrypted.length - 1; i >= 0; i--) {
@@ -593,7 +746,11 @@ export function useChannelMessages(
         if (knownMessageIdsRef.current.has(row.id)) continue
         knownMessageIdsRef.current.add(row.id)
         older.push(
-          await decryptMessageRow(row, currentUserId, decryptDepsRef.current)
+          await decryptMessageRowOnce(
+            { baseUrl, userId: currentUserId, serverId, channelId },
+            row,
+            decryptDepsRef.current
+          )
         )
         if (i % 5 === 0) {
           await new Promise<void>((r) => setTimeout(r, 0))
@@ -673,52 +830,56 @@ export function useChannelMessages(
         return
       }
 
-      let envelope: MessageEnvelopeV1 | null = null
-      let decryptionFailed = false
+      // Rituals fork (train 27): the same single-flight gate as the history
+      // load, so a line that arrives while a load of the same message runs
+      // is decrypted once and both get the same row. The row path rejects
+      // non-private wire messages without decrypting, as this handler did,
+      // and writes the cache under the same rule (a valid v1 envelope only).
+      // It reads the cache only after a failed decrypt, so live lines reach
+      // the MLS mutex in the order they arrived.
+      let msg: ChatMessage = {
+        id,
+        sender: senderId,
+        envelope: null,
+        decryptionFailed: false,
+        timestamp: ts,
+      }
       const ciphertext = data.ciphertext
       if (ciphertext) {
         try {
-          const ct = base64ToUint8Array(ciphertext)
-          if (!isMLSPrivateMessage(ct)) {
-            // Drop signalling/control frames silently from the chat
-            // surface: they are never valid application data. No
-            // decryptFromChannel call, no plaintext, no cache write.
-            console.warn(
-              "[useChannelMessages] realtime non-private MLS wire message rejected",
-              { channelId, messageId: id, senderId }
-            )
-            decryptionFailed = true
-          } else {
-            const plaintext =
-              await decryptDepsRef.current.decryptFromChannel(ct)
-            envelope = decodePlaintext(plaintext, false)
-            decryptionFailed = envelope === null
-            if (envelope !== null) {
-              await decryptDepsRef.current.setCachedMessage?.(id, {
-                content: plaintext,
-                senderId,
-                timestamp: ts,
-              })
-            }
-          }
+          const row = await decryptMessageRowOnce(
+            {
+              baseUrl,
+              userId: currentUserId,
+              serverId: serverId ?? "",
+              channelId,
+            },
+            { id, channelId, senderId, ciphertext, timestamp: ts },
+            decryptDepsRef.current,
+            { matchPendingSend: false, cacheFirst: false }
+          )
+          msg = { ...row, id }
         } catch (err) {
           console.warn(
             "[useChannelMessages] realtime decrypt failed",
             { channelId, messageId: id, senderId },
             err
           )
-          decryptionFailed = true
+          msg = { ...msg, decryptionFailed: true }
         }
       }
-      const msg: ChatMessage = {
-        id,
-        sender: senderId,
-        envelope,
-        decryptionFailed,
-        timestamp: ts,
-      }
       onNewMessageRef.current?.()
-      setMessages((prev) => [...prev, msg])
+      // A drawn plaintext is never replaced by a placeholder for the same
+      // message, and one id is one row.
+      setMessages((prev) => {
+        const at = prev.findIndex((m) => m.id === id)
+        if (at < 0) return [...prev, msg]
+        const earlier = prev[at]
+        if (msg.decryptionFailed && !earlier.decryptionFailed && earlier.envelope) {
+          return prev
+        }
+        return prev.map((m, i) => (i === at ? msg : m))
+      })
       if (
         markReadEnabledRef.current &&
         data.id &&
@@ -775,13 +936,19 @@ export function useChannelMessages(
         latestBackendTsRef.current = ts
       }
 
-      setMessages((prev) =>
-        prev.map((m) =>
+      setMessages((prev) => {
+        // Rituals fork (train 27): the history page may already hold the
+        // stored row (read from this device's pending send). One id is one
+        // row, so the optimistic copy goes.
+        if (prev.some((m) => m.id === realId)) {
+          return prev.filter((m) => m.id !== localId)
+        }
+        return prev.map((m) =>
           m.id === localId
             ? { ...m, id: realId, pending: false, failed: false, timestamp: ts }
             : m
         )
-      )
+      })
 
       const pending = pendingEnvelopeByLocalIdRef.current.get(localId)
       if (pending) {
@@ -808,7 +975,7 @@ export function useChannelMessages(
       wsClient.off("error", onError)
       wsClient.unsubscribeChannel(channelId)
     }
-  }, [wsClient, channelId, currentUserId])
+  }, [wsClient, channelId, currentUserId, serverId, baseUrl])
 
   React.useEffect(() => {
     if (!wsClient || !channelId || !serverId) return
@@ -862,9 +1029,9 @@ export function useChannelMessages(
             if (ts > nextCursorTs) nextCursorTs = ts
             if (knownMessageIdsRef.current.has(row.id)) continue
             knownMessageIdsRef.current.add(row.id)
-            const decrypted = await decryptMessageRow(
+            const decrypted = await decryptMessageRowOnce(
+              { baseUrl, userId: currentUserId, serverId, channelId },
               row,
-              currentUserId,
               decryptDepsRef.current
             )
             appended.push(decrypted)
@@ -970,6 +1137,9 @@ export function useChannelMessages(
         pending: true,
         failed: false,
       }
+      // Rituals fork (train 27): a send made while the history page loads
+      // is a row of this load, so the page merge keeps it.
+      knownMessageIdsRef.current.add(tempId)
       setMessages((prev) => [...prev, optimistic])
       setIsSending(true)
       const pendingEntry = {

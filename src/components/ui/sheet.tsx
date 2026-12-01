@@ -55,7 +55,7 @@ function SheetOverlay({
     <SheetPrimitive.Overlay
       data-slot="sheet-overlay"
       className={cn(
-        "fixed inset-0 z-50 bg-black/10 duration-100 supports-backdrop-filter:backdrop-blur-xs data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
+        "fixed inset-0 z-50 bg-black/25 duration-100 data-open:animate-in data-open:fade-in-0 data-closed:animate-out data-closed:fade-out-0",
         className
       )}
       {...props}
@@ -95,7 +95,7 @@ function SheetContent({
             <Button
               variant="ghost"
               size="icon-sm"
-              className="absolute top-3 right-3 bg-background/80 text-foreground backdrop-blur hover:bg-background hover:text-foreground"
+              className="absolute top-3 right-3 bg-background text-foreground hover:bg-background hover:text-foreground"
             >
               <XIcon />
               <span className="sr-only">Close</span>

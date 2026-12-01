@@ -57,6 +57,7 @@ import {
 } from "@/hooks/useAttachmentUploader"
 import type { AttachmentRef, GifRef, MessageEnvelopeV1 } from "@/lib/messageEnvelope"
 import { earlierMessagesElsewhereBefore } from "@/lib/ritualsSpaceLink"
+import { DIRECT_RECOVERY_PLACEHOLDER } from "@/lib/ritualsSpaceDirect"
 
 const RECOVERY_PLACEHOLDER =
   "Sent before this device joined the space. End-to-end encryption keeps it private."
@@ -87,6 +88,11 @@ interface RealChatProps {
   onMarkRead?: ((channelId: string) => void) | null
   onNewMessage?: () => void
   maxAttachmentBytes?: number
+  /** Composer placeholder; the composer's own default when absent. */
+  placeholder?: string
+  /** Rituals fork (train 27): a conversation between two friends. A line
+   *  this device cannot decrypt says so in the conversation's words. */
+  direct?: boolean
 }
 
 const EMPTY_MEMBERS: ServerMember[] = []
@@ -106,6 +112,8 @@ export function RealChat({
   onMarkRead = null,
   onNewMessage,
   maxAttachmentBytes,
+  placeholder,
+  direct = false,
 }: RealChatProps) {
   const displayNameMap = React.useMemo(() => {
     const map = new Map<string, string>()
@@ -232,8 +240,13 @@ export function RealChat({
   const groups = React.useMemo(() => groupConsecutive(messages), [messages])
 
   const messageBodyCtx = React.useMemo<MessageBodyContext>(
-    () => ({ getToken, baseUrl, earlierElsewhereBefore: earlierMessagesElsewhereBefore(serverId) }),
-    [getToken, baseUrl, serverId]
+    () => ({
+      getToken,
+      baseUrl,
+      earlierElsewhereBefore: earlierMessagesElsewhereBefore(serverId),
+      recoveryPlaceholder: direct ? DIRECT_RECOVERY_PLACEHOLDER : RECOVERY_PLACEHOLDER,
+    }),
+    [getToken, baseUrl, serverId, direct]
   )
 
   const handleDragEnter = React.useCallback((event: React.DragEvent) => {
@@ -303,7 +316,7 @@ export function RealChat({
                   </svg>
                 </EmptyMedia>
                 <EmptyDescription>
-                  no messages yet, start the conversation
+                  {direct ? "No messages yet." : "no messages yet, start the conversation"}
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
@@ -357,6 +370,7 @@ export function RealChat({
         <MessageComposer
           key={channelId}
           channelName={channelName}
+          placeholder={placeholder}
           onSend={handleSend}
           onFilesSelected={(files) => uploader.add(files)}
           sendDisabled={sendDisabled}
@@ -376,7 +390,7 @@ function dragEventHasFiles(event: React.DragEvent): boolean {
 
 function AttachmentDropOverlay() {
   return (
-    <div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-lg border border-dashed border-primary/60 bg-background/85 shadow-lg backdrop-blur-sm">
+    <div className="pointer-events-none absolute inset-2 z-50 flex items-center justify-center rounded-lg border border-dashed border-primary/60 bg-background/95 shadow-lg">
       <div
         className="flex flex-col items-center gap-2 text-center"
         role="status"
@@ -747,6 +761,7 @@ interface MessageBodyContext {
   getToken: () => string | null
   baseUrl: string
   earlierElsewhereBefore: number | null
+  recoveryPlaceholder: string
 }
 
 const MessageBodyContext = React.createContext<MessageBodyContext | null>(null)
@@ -758,7 +773,7 @@ function MessageBody({ message }: { message: ChatMessage }) {
       <span className="text-sm italic text-muted-foreground">
         {ctx?.earlierElsewhereBefore != null && message.timestamp < ctx.earlierElsewhereBefore
           ? LINKED_PLACEHOLDER
-          : RECOVERY_PLACEHOLDER}
+          : ctx?.recoveryPlaceholder ?? RECOVERY_PLACEHOLDER}
       </span>
     )
   }

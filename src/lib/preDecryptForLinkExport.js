@@ -37,6 +37,7 @@ import * as mlsGroupLib from './mlsGroup';
 import * as mlsStoreLib from './mlsStore';
 import * as hushCryptoLib from './hushCrypto';
 import * as apiLib from './api';
+import { withChannelMLSMutex, textChannelKey } from './channelMLSMutex';
 
 const PAGE_LIMIT = 100;
 const MAX_CHANNELS_PER_GUILD = 200;
@@ -173,24 +174,33 @@ async function preDecryptChannel({ activeDb, channelId, messages, deps, mlsGroup
       stats.failed++;
       continue;
     }
-    const plaintext = await decryptOnce(deps, mlsGroup, channelId, ciphertext);
-    if (plaintext == null) {
-      stats.failed++;
-      continue;
-    }
-    const ts = msg.timestamp ? new Date(msg.timestamp).getTime() : Date.now();
-    try {
-      await mlsStore.setLocalPlaintext(activeDb, msg.id, {
-        plaintext,
-        senderId: msg.senderId ?? undefined,
-        timestamp: ts,
-        channelId,
-      });
-      stats.decrypted++;
-    } catch (err) {
-      console.warn('[preDecryptForLinkExport] setLocalPlaintext failed for', msg.id, err);
-      stats.failed++;
-    }
+    // Rituals fork (train 27): hold the channel's MLS mutex, as every other
+    // stateful group call does (useMLS.decryptFromChannel). An open chat on
+    // this device may be reading the same channel, and a message key can be
+    // used once. Inside the mutex: look in the cache again (the chat may have
+    // read this message meanwhile), and write the plaintext before releasing,
+    // so a chat decrypt queued behind this one finds it after its own
+    // decrypt of the used key fails.
+    const outcome = await withChannelMLSMutex(textChannelKey(channelId), async () => {
+      const cached = await mlsStore.getLocalPlaintext(activeDb, msg.id).catch(() => null);
+      if (cached?.plaintext) return 'skipped';
+      const plaintext = await decryptOnce(deps, mlsGroup, channelId, ciphertext);
+      if (plaintext == null) return 'failed';
+      const ts = msg.timestamp ? new Date(msg.timestamp).getTime() : Date.now();
+      try {
+        await mlsStore.setLocalPlaintext(activeDb, msg.id, {
+          plaintext,
+          senderId: msg.senderId ?? undefined,
+          timestamp: ts,
+          channelId,
+        });
+        return 'decrypted';
+      } catch (err) {
+        console.warn('[preDecryptForLinkExport] setLocalPlaintext failed for', msg.id, err);
+        return 'failed';
+      }
+    });
+    stats[outcome]++;
   }
   return stats;
 }

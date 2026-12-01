@@ -69,7 +69,7 @@ export function VoiceControlsBar({
   const screenSupported = IS_SCREEN_SHARE_SUPPORTED
   return (
     <div className="pointer-events-none absolute inset-x-0 bottom-3 z-20 flex justify-center px-3">
-      <Card className="pointer-events-auto flex h-14 flex-row items-center gap-1.5 rounded-full border bg-background/95 px-3 py-0 backdrop-blur ring-0">
+      <Card className="pointer-events-auto flex h-14 flex-row items-center gap-1.5 rounded-full border bg-background px-3 py-0 ring-0">
         <SplitButton
           active={isMicOn}
           activeVariant="default"

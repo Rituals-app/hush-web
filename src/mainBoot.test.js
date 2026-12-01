@@ -8,17 +8,27 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 // first while other Space pages are open, or offers a retry.
 
 const calls = vi.hoisted(() => []);
-const state = vi.hoisted(() => ({ outcomes: [], controllerChanged: false, framed: false, appError: null }));
+const state = vi.hoisted(() => ({
+  outcomes: [], controllerChanged: false, framed: false, appError: null, quiet: false, storageUsable: true, accountBlocked: false,
+}));
 
 vi.mock('./lib/ritualsSpaceBoot.js', () => ({}));
 vi.mock('./lib/ritualsSpace', () => ({
-  ensureSpaceAccount: vi.fn(async () => { calls.push('account'); }),
+  ensureSpaceAccount: vi.fn(async () => {
+    calls.push('account');
+    if (state.accountBlocked) throw new Error('space_account_switch_blocked');
+  }),
   isFramed: vi.fn(() => state.framed),
+  isQuietSpaceTicket: vi.fn(() => state.quiet),
+  postToRitualsHost: vi.fn((message) => { calls.push(`host:${message.type}:${message.reason}`); }),
   postToRitualsParent: vi.fn((message) => { calls.push(`parent:${message.type}`); }),
   readSpaceTicket: vi.fn(() => { calls.push('ticket'); return null; }),
 }));
 vi.mock('./lib/ritualsSpaceProbe', () => ({
-  checkFrameStorage: vi.fn(async () => { calls.push('storage'); return { usable: true }; }),
+  checkFrameStorage: vi.fn(async () => {
+    calls.push('storage');
+    return state.storageUsable ? { usable: true } : { usable: false, reason: 'indexeddb_unavailable' };
+  }),
 }));
 vi.mock('./lib/ritualsSpaceInstance', () => ({
   isFrameHostTopLevel: vi.fn(() => { calls.push('frame-host'); return false; }),
@@ -65,7 +75,9 @@ function noticeButton() {
 /** Boots src/main.jsx and waits until `settled` passes, then one more tick. */
 async function boot(setup, settled) {
   calls.length = 0;
-  Object.assign(state, { outcomes: [], controllerChanged: false, framed: false, appError: null }, setup);
+  Object.assign(state, {
+    outcomes: [], controllerChanged: false, framed: false, appError: null, quiet: false, storageUsable: true, accountBlocked: false,
+  }, setup);
   state.outcomes = [...state.outcomes];
   document.body.innerHTML = '<div id="root"></div>';
   vi.resetModules();
@@ -279,5 +291,32 @@ describe('when the app module fails to load (src/main.jsx)', () => {
     const order = await boot({ outcomes: ['none-waiting'], framed: true, appError: new Error('boom') }, showsNotice(BROKEN));
 
     expect(order).toEqual(['frame-host', 'quiet', 'ticket', 'storage', 'account', 'app', 'parent:busy']);
+  });
+});
+
+// Train 27: the hidden quiet join page answers a failure before the app runs
+// to its host (join-failed), and shows the pane nothing that asks to be seen.
+describe('the quiet join page at boot (src/main.jsx)', () => {
+  it('answers other_tab when another Space tab blocks the account switch', async () => {
+    const order = await boot({ quiet: true, accountBlocked: true }, lastCall('host:join-failed:other_tab'));
+    expect(order).toEqual(['frame-host', 'quiet', 'ticket', 'account', 'host:join-failed:other_tab']);
+    expect(notice()).toBeNull();
+  });
+
+  it('answers unavailable when the frame cannot keep data, and never boots', async () => {
+    const order = await boot({ quiet: true, framed: true, storageUsable: false }, lastCall('host:join-failed:unavailable'));
+    expect(order).toEqual(['frame-host', 'quiet', 'ticket', 'storage', 'host:join-failed:unavailable']);
+    expect(notice()).toBeNull();
+  });
+
+  it('answers unavailable when the app does not load, without asking to be shown', async () => {
+    const order = await boot({ quiet: true, framed: true, appError: chunkError() }, lastCall('host:join-failed:unavailable'));
+    expect(order).toEqual(['frame-host', 'quiet', 'ticket', 'storage', 'account', 'app', 'host:join-failed:unavailable']);
+    expect(order).not.toContain('parent:busy');
+  });
+
+  it('a ticket a person opened keeps the visible notices', async () => {
+    const order = await boot({ accountBlocked: true }, showsNotice('Another Space tab is still open on this device. Close it, then open the Space again from Rituals.'));
+    expect(order.some((call) => call.startsWith('host:'))).toBe(false);
   });
 });

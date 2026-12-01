@@ -69,6 +69,11 @@ import {
   postToRitualsHost,
   postToRitualsParent,
 } from "@/lib/ritualsSpace"
+import {
+  directComposerPlaceholder,
+  readDirectSpace,
+  subscribeDirectSpaces,
+} from "@/lib/ritualsSpaceDirect"
 import { RitualsMark } from "@/components/brand/HushLogo"
 import type {
   MemberRole,
@@ -1231,6 +1236,47 @@ export function AuthenticatedApp() {
     [instanceUrl, getTokenForInstance]
   )
 
+  // Rituals fork (train 27): a conversation between two friends (remembered
+  // from its ticket by SpacePage) shows no channel chrome, and its composer
+  // names the friend. A task Space looks as before.
+  const [directVersion, setDirectVersion] = React.useState(0)
+  React.useEffect(
+    () => subscribeDirectSpaces(() => setDirectVersion((n) => n + 1)),
+    []
+  )
+  const activeServerId = activeServer?.id ?? null
+  const directSpace = React.useMemo(
+    () => readDirectSpace(activeServerId),
+    // directVersion: re-read when an open refreshes the entry.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [activeServerId, directVersion]
+  )
+  const isDirect = directSpace != null
+  const directPlaceholder = isDirect
+    ? directComposerPlaceholder(directSpace?.peer)
+    : undefined
+  // The call lives in the channel sidebar (the Space's voice channel). On a
+  // narrow screen that sidebar opens only from the header's trigger, which a
+  // conversation does not show, so its narrow row keeps a menu control and
+  // one call button.
+  const directVoiceChannel = isDirect
+    ? channels.find((c) => c.kind === "voice") ?? null
+    : null
+  const inThisSpacesCall =
+    joinedVoice != null && activeServerId != null && joinedVoice.serverId === activeServerId
+  const directCall = directVoiceChannel
+    ? {
+        label: inThisSpacesCall
+          ? "Back to the call"
+          : directSpace?.peer
+            ? `Call ${directSpace.peer}`
+            : "Start a call",
+        onClick: inThisSpacesCall
+          ? handleJumpToVoice
+          : () => handleSelectChannel(directVoiceChannel.id),
+      }
+    : null
+
   // Build message body for current channel.
   const isHomeSurface = !activeServer
   const isCatchUp = isHomeSurface && params.channelSlug === "catch-up"
@@ -1256,6 +1302,8 @@ export function AuthenticatedApp() {
         members={members}
         baseUrl={baseUrl}
         maxAttachmentBytes={activeMaxAttachmentBytes}
+        placeholder={directPlaceholder}
+        direct={isDirect}
       />
     ) : null
 
@@ -1327,6 +1375,8 @@ export function AuthenticatedApp() {
       onKickMember={handleKickMember}
       onDirectMessage={handleDirectMessage}
       messageBody={chatBody}
+      direct={isDirect && activeChannel.kind === "text"}
+      directCall={directCall}
       favoriteIds={favoriteIds}
       onAddFavorite={handleAddFavorite}
       onRemoveFavorite={handleRemoveFavorite}

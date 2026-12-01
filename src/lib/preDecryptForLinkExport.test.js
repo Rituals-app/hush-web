@@ -6,6 +6,7 @@
 
 import { describe, it, expect, vi } from 'vitest';
 import { preDecryptForLinkExport } from './preDecryptForLinkExport';
+import { withChannelMLSMutex, textChannelKey } from './channelMLSMutex';
 
 function bytesToBase64(bytes) {
   let bin = '';
@@ -196,6 +197,33 @@ describe('preDecryptForLinkExport', () => {
     expect(summary.decrypted).toBe(0);
     expect(summary.failed).toBe(0);
     expect(stubs.localPlaintextStore.get('mPre').plaintext).toBe('cached');
+    expect(stubs.mlsGroup.decryptMessage).not.toHaveBeenCalled();
+  });
+
+  it('waits for the channel mutex, and skips a message the open chat read meanwhile', async () => {
+    const stubs = makeStubs({
+      guilds: [{ id: 'g' }],
+      channelsByGuild: { g: [{ id: 'c-mutex', type: 'text' }] },
+      messagesByChannel: {
+        'c-mutex': [makeMessage('mChat', 'alice', 'from alice', '2026-04-01T00:00:00Z')],
+      },
+    });
+    // The open chat on this device is decrypting in the same channel.
+    let release;
+    const chat = withChannelMLSMutex(
+      textChannelKey('c-mutex'),
+      () => new Promise((r) => { release = r; }),
+    );
+    const run = preDecryptForLinkExport({ activeDb: stubs.activeDb, token: 't', _deps: stubs });
+    await vi.waitFor(() => expect(stubs.mlsStore.getLocalPlaintext).toHaveBeenCalledTimes(1));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(stubs.mlsGroup.decryptMessage).not.toHaveBeenCalled();
+    // The chat used the key and wrote the plaintext, then let go.
+    stubs.localPlaintextStore.set('mChat', { plaintext: 'from alice', timestamp: 1 });
+    release();
+    await chat;
+    const summary = await run;
+    expect(summary).toMatchObject({ processed: 1, skipped: 1, decrypted: 0, failed: 0 });
     expect(stubs.mlsGroup.decryptMessage).not.toHaveBeenCalled();
   });
 

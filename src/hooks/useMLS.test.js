@@ -431,8 +431,24 @@ describe('useMLS', () => {
         .mockRejectedValue(Object.assign(new Error('down'), { status: 503 }));
       mockDeps.mlsGroup.leaveAllChannelGroups = vi.fn().mockResolvedValue(undefined);
       const { ensureChannelGroup } = useMLS({ getStore, getToken, channelId: 'ch-1', _deps: mockDeps });
-      await ensureChannelGroup();
+      expect(await ensureChannelGroup()).toBe(false);
       expect(mockDeps.mlsGroup.leaveAllChannelGroups).not.toHaveBeenCalled();
+    });
+
+    // Train 27: the open tells the Rituals host, so the result must be true only when the epoch is stored.
+    it('resolves true once the group epoch is stored after the join', async () => {
+      let epoch = null;
+      mockDeps.mlsStore.getGroupEpoch = vi.fn(async () => epoch);
+      mockDeps.mlsGroup.joinOrCreateChannelGroup = vi.fn(async () => { epoch = 4; });
+      const { ensureChannelGroup } = useMLS({ getStore, getToken, channelId: 'ch-1', _deps: mockDeps });
+      expect(await ensureChannelGroup()).toBe(true);
+    });
+
+    it('resolves false when the join left no epoch (another path still creating it)', async () => {
+      mockDeps.mlsStore.getGroupEpoch = vi.fn().mockResolvedValue(null);
+      mockDeps.mlsGroup.joinOrCreateChannelGroup = vi.fn().mockResolvedValue(undefined);
+      const { ensureChannelGroup } = useMLS({ getStore, getToken, channelId: 'ch-1', _deps: mockDeps });
+      expect(await ensureChannelGroup()).toBe(false);
     });
   });
 

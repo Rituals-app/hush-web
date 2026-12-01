@@ -18,6 +18,18 @@
  * ticket: a remount re-attaches instead of registering or claiming twice.
  * Claims are idempotent on the server, so a repeat tap lands in the same
  * space.
+ *
+ * Train 27 (2026-11-30):
+ *   - Once the chat of the opened Space holds its text group on this device,
+ *     the host hears `{type:"joined", device}` once (src/lib/ritualsSpaceJoin.js).
+ *   - A friend conversation's ticket (`kind:"friend"`, `peer`) is remembered
+ *     per Space so the chat shows it as a conversation (ritualsSpaceDirect.js).
+ *   - A quiet ticket (`quiet:true`) opens the quiet join page instead of the
+ *     chat: set up this device if needed, claim, join the text group, answer
+ *     `joined`, show nothing. It stays up and takes more tickets, one at a
+ *     time, by `{type:"join", ticket}` from the parent frame or by a new
+ *     `/space#t=` fragment from the native host. It never mounts the chat,
+ *     fetches messages, marks anything seen, joins voice or leaves `/space`.
  */
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useNavigate } from 'react-router-dom';
@@ -35,6 +47,7 @@ import { useBootController } from '../hooks/useBootController.jsx';
 import { BODY_SCROLL_MODE, useBodyScrollMode } from '../hooks/useBodyScrollMode';
 import { getActiveAuthInstanceUrlSync, normalizeInstanceUrl } from '../lib/authInstanceStore';
 import { buildGuildRouteRef } from '../lib/slugify';
+import { getGuildChannels } from '../lib/api';
 import {
   RITUALS_HOME_URL,
   SPACE_SOURCE_LINKS,
@@ -42,13 +55,25 @@ import {
   classifySpaceError,
   clearSpaceTicket,
   isEmbedded,
+  isOtherSpaceAccount,
+  isQuietSpaceTicket,
   postToRitualsHost,
   readSpaceTicket,
   readSpaceTicketHints,
+  reloadForSpaceTicket,
+  setQuietJoinHandler,
   spaceDisplayName,
   spaceUsernameCandidates,
   subscribeSpaceTicket,
 } from '../lib/ritualsSpace';
+import { rememberDirectSpace } from '../lib/ritualsSpaceDirect';
+import {
+  QUIET_JOIN_RELOADING,
+  createQuietJoiner,
+  expectSpaceJoined,
+  joinSpaceTextGroup,
+  spaceDeviceTag,
+} from '../lib/ritualsSpaceJoin';
 import {
   consumeDeviceJustLinked,
   joinLinkedDeviceChannels,
@@ -57,6 +82,8 @@ import {
 
 /** How long the page waits for a session or the space list before offering Retry. */
 const STALL_TIMEOUT_MS = 25_000;
+/** How long the quiet join page waits on a locked identity before answering `locked`. */
+const QUIET_LOCKED_GRACE_MS = 4_000;
 
 const flights = new Map();
 
@@ -78,6 +105,26 @@ function singleFlight(key, run) {
 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function codedError(code) {
+  return Object.assign(new Error(code), { code });
+}
+
+/** Waits (briefly) for the session token to change after a re-authentication. */
+async function waitForNewToken(authRef, previous, timeoutMs = 3000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const next = authRef.current?.token;
+    if (next && next !== previous) return next;
+    await delay(50);
+  }
+  return null;
+}
+
+/** The quiet join page: nothing to see (the host keeps it hidden anyway). */
+function QuietJoinScreen() {
+  return <div data-rituals-quiet-join="" aria-hidden="true" className="fixed inset-0 bg-transparent" />;
 }
 
 /** The space origin: the active auth instance, which is this page's origin. */
@@ -247,22 +294,101 @@ export default function SpacePage() {
   const hints = useMemo(() => (ticket ? readSpaceTicketHints(ticket) : null), [ticket]);
   const userId = auth.user?.id ?? null;
   const token = auth.token ?? null;
+  // Quiet join page (train 27): chosen by the ticket this page entry runs on,
+  // and only inside the Rituals host (its frame or the native web view).
+  const quiet = hints?.quiet === true && isEmbedded();
+  const quietRef = useRef(quiet);
+  quietRef.current = quiet;
+  const quietStartedRef = useRef(false);
 
   useEffect(() => {
     document.title = 'Rituals Space';
   }, []);
 
-  // A newer ticket delivered to this running page restarts the entry.
+  // ── Quiet join: one ticket at a time, answered to the host ─────────────
+  const runQuietTicket = useCallback(async (next) => {
+    // A ticket for another Rituals account: wipe and re-provision at the next
+    // boot, exactly as an open does (the page reloads on /space).
+    if (isOtherSpaceAccount(next)) {
+      reloadForSpaceTicket(next);
+      throw codedError(QUIET_JOIN_RELOADING);
+    }
+    const instanceUrl = spaceInstanceUrl();
+    let current = authRef.current;
+    if (!current?.token || !current?.user?.id) throw codedError('no_identity');
+    let result;
+    try {
+      result = await claimRitualsSpace(current.token, next, instanceUrl);
+    } catch (err) {
+      // A stale session: mint a fresh one once, then claim again.
+      if (Number(err?.status) !== 401) throw err;
+      const previous = current.token;
+      if (!(await current.reauthenticateNow())) throw err;
+      if (!(await waitForNewToken(authRef, previous))) throw err;
+      current = authRef.current;
+      result = await claimRitualsSpace(current.token, next, instanceUrl);
+    }
+    clearSpaceTicket(next);
+    rememberDirectSpace(result.serverId, readSpaceTicketHints(next));
+    const deviceId = getDeviceId();
+    const uid = current.user.id;
+    let channelId = result.channelId;
+    if (!channelId) {
+      const channels = await getGuildChannels(current.token, result.serverId, instanceUrl);
+      channelId = (Array.isArray(channels) ? channels : []).find((c) => c?.type === 'text' && typeof c.id === 'string')?.id ?? null;
+    }
+    if (!channelId) throw codedError('no_channel');
+    await joinSpaceTextGroup({ userId: uid, deviceId, token: current.token, baseUrl: instanceUrl, channelId });
+    return { device: await spaceDeviceTag(uid, deviceId) };
+  }, []);
+
+  const joinerRef = useRef(null);
+  if (!joinerRef.current) {
+    joinerRef.current = createQuietJoiner({ run: (t) => runQuietTicket(t), classify: classifySpaceError });
+    // Setting up this device comes first: until then a further ticket is busy.
+    joinerRef.current.hold();
+  }
+
+  // The parent frame's `{type:"join", ticket}` reaches the joiner only while
+  // this is the quiet join page.
+  useEffect(() => {
+    if (!quiet) return undefined;
+    const joiner = joinerRef.current;
+    setQuietJoinHandler((next) => { void joiner.submit(next); });
+    return () => setQuietJoinHandler(null);
+  }, [quiet]);
+
+  // A newer ticket delivered to this running page restarts the entry. On the
+  // quiet join page a newer quiet ticket (the native host's way to send one)
+  // is one more join instead; a ticket a person opened leaves quiet mode.
   useEffect(() => subscribeSpaceTicket((next) => {
+    const nextQuiet = isEmbedded() && isQuietSpaceTicket(next);
+    if (quietRef.current && nextQuiet) {
+      void joinerRef.current.submit(next);
+      return;
+    }
+    if (!nextQuiet) {
+      // A person opened a Space here: a quiet ticket that comes later starts
+      // the quiet page afresh (set-up first, then its own first run).
+      quietStartedRef.current = false;
+      joinerRef.current.hold();
+    }
     setTicket(next);
     setClaim(null);
     setErrorKind(null);
     setAttempt((n) => n + 1);
   }), []);
 
-  // Terminal screens tell the native host (it may be showing a loader).
+  // Terminal screens tell the native host (it may be showing a loader). The
+  // quiet join page answers `join-failed` instead and shows nothing.
   useEffect(() => {
-    if (errorKind) postToRitualsHost({ type: 'error', reason: errorKind });
+    if (!errorKind) return;
+    if (quietRef.current) {
+      joinerRef.current.release();
+      joinerRef.current.fail(errorKind);
+      return;
+    }
+    postToRitualsHost({ type: 'error', reason: errorKind });
   }, [errorKind]);
 
   const fail = useCallback((kind) => {
@@ -298,7 +424,7 @@ export default function SpacePage() {
   // ── 2. Signed in: claim the seat (idempotent) ──────────────────────────
   const signedIn = bootState === 'ready' || bootState === 'booted';
   useEffect(() => {
-    if (!ticket || errorKind || !signedIn || !token || !userId || claim) return undefined;
+    if (quiet || !ticket || errorKind || !signedIn || !token || !userId || claim) return undefined;
     let cancelled = false;
     const instanceUrl = spaceInstanceUrl();
     singleFlight(`claim:${ticket}:${userId}`, () => claimRitualsSpace(token, ticket, instanceUrl))
@@ -321,11 +447,34 @@ export default function SpacePage() {
         fail(classifySpaceError(err));
       });
     return () => { cancelled = true; };
-  }, [ticket, errorKind, signedIn, token, userId, claim, attempt, fail]);
+  }, [quiet, ticket, errorKind, signedIn, token, userId, claim, attempt, fail]);
+
+  // ── 2q. Quiet join page: signed in → the joiner takes the first ticket ──
+  useEffect(() => {
+    if (!quiet || !ticket || errorKind || !signedIn || !token || !userId) return;
+    if (quietStartedRef.current) return;
+    quietStartedRef.current = true;
+    const joiner = joinerRef.current;
+    joiner.release();
+    void joiner.submit(ticket);
+  }, [quiet, ticket, errorKind, signedIn, token, userId]);
+
+  // The quiet page cannot ask for a PIN: an identity that stays locked is
+  // answered, not shown (after a short grace, so a passing boot state is not
+  // taken for a lock).
+  const locked = bootState === 'needs_pin' || bootState === 'pin_setup'
+    || (bootState === 'needs_login' && auth.hasVault);
+  useEffect(() => {
+    // Once the joiner has started it answers for itself: a later lock (or a
+    // dropped session) must not answer a ticket that is still running.
+    if (!quiet || !ticket || errorKind || !locked || quietStartedRef.current) return undefined;
+    const timer = setTimeout(() => fail('locked'), QUIET_LOCKED_GRACE_MS);
+    return () => clearTimeout(timer);
+  }, [quiet, ticket, errorKind, locked, fail]);
 
   // ── 3. Open the space once it is in the list ───────────────────────────
   useEffect(() => {
-    if (!claim || errorKind || bootState !== 'booted') return undefined;
+    if (quiet || !claim || errorKind || bootState !== 'booted') return undefined;
     let cancelled = false;
     (async () => {
       const instanceUrl = spaceInstanceUrl();
@@ -366,6 +515,14 @@ export default function SpacePage() {
         }).catch((err) => console.warn('[space] joining channels after link failed:', err));
       }
       clearSpaceTicket(ticket);
+      // Train 27: a friend conversation is shown as one; the chat's group
+      // step tells the host once this device holds the group.
+      rememberDirectSpace(claim.serverId, hints);
+      expectSpaceJoined({
+        serverId: claim.serverId,
+        userId: authRef.current.user?.id ?? null,
+        deviceId: getDeviceId(),
+      });
       const host = new URL(instanceUrl).host;
       const ref = buildGuildRouteRef('space', claim.serverId);
       navigate(
@@ -374,16 +531,19 @@ export default function SpacePage() {
       );
     })();
     return () => { cancelled = true; };
-  }, [claim, errorKind, bootState, refreshGuilds, navigate, ticket, fail]);
+  }, [quiet, claim, errorKind, bootState, refreshGuilds, navigate, ticket, hints, fail]);
 
   // ── Watchdog: never spin forever (offline unlock, slow boot) ────────────
+  // The quiet page watches only its setup: once the joiner runs it answers,
+  // also when the session drops for a moment during a run.
+  const quietRunning = quiet && signedIn && Boolean(token) && Boolean(userId);
   useEffect(() => {
-    if (!ticket || errorKind) return undefined;
+    if (!ticket || errorKind || quietRunning || (quiet && quietStartedRef.current)) return undefined;
     if (bootState === 'needs_pin' || bootState === 'pin_setup') return undefined;
     if (bootState === 'needs_login' && auth.hasVault) return undefined;
-    const timer = setTimeout(() => fail('network'), STALL_TIMEOUT_MS);
+    const timer = setTimeout(() => fail(quiet ? 'timeout' : 'network'), STALL_TIMEOUT_MS);
     return () => clearTimeout(timer);
-  }, [ticket, errorKind, bootState, auth.hasVault, attempt, fail]);
+  }, [ticket, errorKind, quiet, quietRunning, bootState, auth.hasVault, attempt, fail]);
 
   const retry = useCallback(async () => {
     setRetrying(true);
@@ -399,6 +559,7 @@ export default function SpacePage() {
   }, []);
 
   // ── Render ──────────────────────────────────────────────────────────────
+  if (quiet) return <QuietJoinScreen />;
   if (errorKind) {
     return <ErrorScreen kind={errorKind} onRetry={retry} retrying={retrying} />;
   }
