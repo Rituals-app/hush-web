@@ -8,6 +8,10 @@
  * its own key absent from A's bytes, drop its group so the external join starts
  * clean, join A's group, and then A must read what B sends.
  *
+ * C1 refinement: B joins A's group between A's PUT and A's read-back, so the
+ * read-back is B's epoch-1 GroupInfo, which holds A's key. A keeps its group,
+ * processes B's commit, and both read each other.
+ *
  * mlsStore keeps one module-level cache and binds one global storage bridge, so
  * each device gets its own mlsStore module instance (vi.resetModules) and
  * openStore() rebinds the bridge to the device that acts next.
@@ -17,7 +21,7 @@ import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import * as wasmPkg from '@gethush/hush-crypto';
 import * as hushCrypto from './hushCrypto';
-import { repairSplitChannelGroup, resetSplitRepairBound } from './mlsGroup';
+import { createChannelGroup, joinChannelGroup, repairSplitChannelGroup, resetSplitRepairBound } from './mlsGroup';
 
 const WASM = path.resolve(__dirname, '../../node_modules/@gethush/hush-crypto/hush_crypto_bg.wasm');
 const CHANNEL = '7e0f4a52-9a51-4c1e-8d3b-2f1c6b0e9a11';
@@ -137,6 +141,84 @@ describe('epoch-0 split on the real wasm (train 29)', () => {
     await a.store.flushStorageCache(a.db);
     expect(read.type).toBe('application');
     expect(new TextDecoder().decode(read.plaintext)).toBe('after the repair');
+    warn.mockRestore();
+  }, 60_000);
+
+  it('C1 refinement: B joins A\'s group between A\'s PUT and read-back; A keeps its group and processes B\'s commit', async () => {
+    wasmPkg.initSync({ module: readFileSync(WASM) });
+    await hushCrypto.init();
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const a = await device('user-a2', 'device-a2');
+    const b = await device('user-b2', 'device-b2');
+
+    // One fake server shared by both devices.
+    const server = { info: null, epoch: null, commits: [] };
+    let bJoinsOnReadBack = true;
+    const api = {
+      putMLSGroupInfo: vi.fn(async (_t, _ch, info, epoch) => { server.info = info; server.epoch = epoch; }),
+      postMLSCommit: vi.fn(async (_t, _ch, commitBytes, _info, epoch) => { server.commits.push({ commitBytes, epoch }); }),
+      getMLSCommitsSinceEpoch: vi.fn(async (_t, _ch, since) => ({ commits: server.commits.filter((c) => c.epoch > since) })),
+      getMLSGroupInfo: vi.fn(async (token) => {
+        if (token === 'jwt-a' && bJoinsOnReadBack) {
+          // B reaches the channel after A's PUT and before A's read-back.
+          bJoinsOnReadBack = false;
+          await b.use();
+          await joinChannelGroup({ db: b.db, token: 'jwt-b', credential: b.cred, mlsStore: b.store, hushCrypto, api }, CHANNEL);
+          await a.use();
+        }
+        return server.info ? { groupInfo: server.info, epoch: server.epoch } : null;
+      }),
+    };
+
+    await a.use();
+    const created = await createChannelGroup(
+      { db: a.db, token: 'jwt-a', credential: a.cred, mlsStore: a.store, hushCrypto, api },
+      CHANNEL,
+    );
+
+    // B's post-merge GroupInfo is at epoch 1, differs from A's bytes, and holds A's key.
+    expect(server.epoch).toBe(1);
+    expect(server.commits.map((c) => c.epoch)).toEqual([1]);
+    expect(await b.store.getGroupEpoch(b.db, CHANNEL)).toBe(1);
+    const kept = new Uint8Array(Buffer.from(server.info, 'base64'));
+    expect(toB64(created.groupInfoBytes)).not.toBe(server.info);
+    expect(includes(kept, a.cred.signingPublicKey)).toBe(true);
+
+    // A kept its group (no join, no commit of its own) and processed B's commit.
+    expect(api.postMLSCommit).toHaveBeenCalledTimes(1);
+    expect(created.epoch).toBe(1);
+    expect(created.groupInfoBytes).not.toBeNull();
+    expect(await a.store.getGroupEpoch(a.db, CHANNEL)).toBe(1);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('mls_create_already_joined'))).toBe(true);
+    expect(warn.mock.calls.some((c) => String(c[0]).includes('mls_create_lost_race'))).toBe(false);
+
+    // Both ways readable: B writes, A reads; A writes, B reads.
+    await b.use();
+    await b.store.preloadGroupState(b.db);
+    const fromB = await hushCrypto.createMessage(
+      GROUP_ID, b.cred.signingPrivateKey, b.cred.signingPublicKey, b.cred.credentialBytes, new TextEncoder().encode('hi from b'),
+    );
+    await b.store.flushStorageCache(b.db);
+
+    await a.use();
+    await a.store.preloadGroupState(a.db);
+    const readA = await hushCrypto.processMessage(
+      GROUP_ID, a.cred.signingPrivateKey, a.cred.signingPublicKey, a.cred.credentialBytes, fromB.messageBytes,
+    );
+    expect(new TextDecoder().decode(readA.plaintext)).toBe('hi from b');
+    const fromA = await hushCrypto.createMessage(
+      GROUP_ID, a.cred.signingPrivateKey, a.cred.signingPublicKey, a.cred.credentialBytes, new TextEncoder().encode('hi from a'),
+    );
+    await a.store.flushStorageCache(a.db);
+
+    await b.use();
+    await b.store.preloadGroupState(b.db);
+    const readB = await hushCrypto.processMessage(
+      GROUP_ID, b.cred.signingPrivateKey, b.cred.signingPublicKey, b.cred.credentialBytes, fromA.messageBytes,
+    );
+    await b.store.flushStorageCache(b.db);
+    expect(new TextDecoder().decode(readB.plaintext)).toBe('hi from a');
     warn.mockRestore();
   }, 60_000);
 });

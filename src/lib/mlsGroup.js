@@ -378,6 +378,12 @@ function isGroupExistsError(err) {
  * group, so it drops its own and joins that one by external commit (then
  * `groupInfoBytes` is null and `epoch` is the joined epoch). A failed read-back
  * keeps today's behaviour (repairSplitChannelGroup looks again later).
+ * Refinement: when the server's other bytes are at epoch >= 1 and contain this
+ * device's 32-byte signing public key, another device already joined this
+ * device's group, so it keeps the group, stores epoch 0 and catches up once
+ * (a failing catch-up is logged, never fatal; `epoch` is the stored epoch after
+ * it). Other bytes at epoch 0, without the key, or with no numeric epoch are
+ * never this device's group: drop and join as above.
  *
  * @param {MlsDeps} deps
  * @param {string} channelId
@@ -420,6 +426,24 @@ export async function createChannelGroup(deps, channelId) {
     console.warn('[mlsGroup] mls_create_read_back_failed', { channelId, reason: errorText(err) });
   }
   if (kept?.groupInfo && kept.groupInfo !== sent) {
+    const keptEpoch = kept.epoch == null ? NaN : Number(kept.epoch);
+    if (
+      Number.isFinite(keptEpoch) && keptEpoch >= 1
+      && sigPub?.length === SIGNING_PUBLIC_KEY_BYTES
+      && includesBytes(fromBase64(kept.groupInfo), sigPub)
+    ) {
+      // Another device joined THIS group between the PUT and the read-back.
+      console.warn('[mlsGroup] mls_create_already_joined; keeping the group and catching up', { channelId, keptEpoch });
+      await mlsStore.setGroupEpoch(db, channelId, result.epoch);
+      try {
+        await catchupCommits(deps, channelId);
+      } catch (err) {
+        // The join commit also arrives through the normal listener later.
+        console.warn('[mlsGroup] mls_create_catchup_failed', { channelId, reason: errorText(err) });
+      }
+      const stored = await mlsStore.getGroupEpoch(db, channelId);
+      return { groupInfoBytes: result.groupInfoBytes, epoch: stored ?? result.epoch };
+    }
     console.warn('[mlsGroup] mls_create_lost_race; joining the group the server kept', { channelId });
     await mlsStore.deleteGroupStorage(db, channelIdBytes);
     await joinChannelGroup(deps, channelId);
