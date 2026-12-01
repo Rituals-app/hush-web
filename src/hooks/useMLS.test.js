@@ -444,6 +444,31 @@ describe('useMLS', () => {
       expect(await ensureChannelGroup()).toBe(true);
     });
 
+    // Train 29 (C2): a held group is caught up, then given the split check, under the mutex.
+    it('runs catch-up and then the split check when this device already holds the group', async () => {
+      mockDeps.mlsStore.getGroupEpoch = vi.fn().mockResolvedValue(0);
+      mockDeps.mlsGroup.joinOrCreateChannelGroup = vi.fn();
+      mockDeps.mlsGroup.repairSplitChannelGroup = vi.fn().mockResolvedValue(false);
+      const { ensureChannelGroup } = useMLS({ getStore, getToken, channelId: 'ch-1', baseUrl: 'https://space.test', _deps: mockDeps });
+      expect(await ensureChannelGroup()).toBe(true);
+      expect(mockDeps.mlsGroup.joinOrCreateChannelGroup).not.toHaveBeenCalled();
+      expect(mockDeps.mlsGroup.repairSplitChannelGroup).toHaveBeenCalledTimes(1);
+      expect(mockDeps.mlsGroup.repairSplitChannelGroup.mock.calls[0][1]).toBe('ch-1');
+      expect(mockDeps.mlsGroup.repairSplitChannelGroup.mock.calls[0][0]).toMatchObject({ token: 'mock-jwt-token', baseUrl: 'https://space.test' });
+      expect(mockDeps.mlsGroup.catchupCommits.mock.invocationCallOrder[0])
+        .toBeLessThan(mockDeps.mlsGroup.repairSplitChannelGroup.mock.invocationCallOrder[0]);
+    });
+
+    it('does not run the split check when it joins or creates the group', async () => {
+      let epoch = null;
+      mockDeps.mlsStore.getGroupEpoch = vi.fn(async () => epoch);
+      mockDeps.mlsGroup.joinOrCreateChannelGroup = vi.fn(async () => { epoch = 0; });
+      mockDeps.mlsGroup.repairSplitChannelGroup = vi.fn().mockResolvedValue(false);
+      const { ensureChannelGroup } = useMLS({ getStore, getToken, channelId: 'ch-1', _deps: mockDeps });
+      expect(await ensureChannelGroup()).toBe(true);
+      expect(mockDeps.mlsGroup.repairSplitChannelGroup).not.toHaveBeenCalled();
+    });
+
     it('resolves false when the join left no epoch (another path still creating it)', async () => {
       mockDeps.mlsStore.getGroupEpoch = vi.fn().mockResolvedValue(null);
       mockDeps.mlsGroup.joinOrCreateChannelGroup = vi.fn().mockResolvedValue(undefined);

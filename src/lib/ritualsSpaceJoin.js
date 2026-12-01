@@ -101,8 +101,9 @@ function codedError(code) {
  * Joins (or, as the first member, creates) the MLS group of one text channel
  * on this device: the same steps as the chat's ensureChannelGroup, under the
  * same per-channel mutex, without fetching or showing any message. A channel
- * this device already holds is left as it is. Rejects unless the group epoch
- * is stored afterwards.
+ * this device already holds is caught up and given the split check
+ * (mlsGroup.repairSplitChannelGroup, train 29): 'joined' when that repaired
+ * it, 'already' otherwise. Rejects unless the group epoch is stored afterwards.
  *
  * @param {{ userId: string, deviceId: string, token: string, baseUrl?: string, channelId: string, _deps?: object }} input
  * @returns {Promise<'joined'|'already'>}
@@ -120,7 +121,21 @@ export async function joinSpaceTextGroup({ userId, deviceId, token, baseUrl = ''
   let outcome = 'already';
   await withChannelMLSMutex(textChannelKey(channelId), async () => {
     const epoch = await mlsStore.getGroupEpoch(db, channelId);
-    if (epoch != null) return;
+    if (epoch != null) {
+      // Train 29 (C2): a device left in a private epoch-0 group by a creation
+      // race repairs itself here. Best effort: a held group stays 'already'.
+      try {
+        await mlsGroup.catchupCommits(deps, channelId);
+      } catch (err) {
+        console.warn('[ritualsSpaceJoin] catch-up before the split check failed', {
+          channelId,
+          reason: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+      if (await mlsGroup.repairSplitChannelGroup(deps, channelId)) outcome = 'joined';
+      return;
+    }
     await mlsGroup.joinOrCreateChannelGroup(deps, channelId);
     outcome = 'joined';
   });

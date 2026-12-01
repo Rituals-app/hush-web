@@ -220,7 +220,11 @@ export function useMLS({ getStore, getHistoryStore, getToken, channelId, baseUrl
       return await withChannelMLSMutex(textChannelKey(channelId), async () => {
         const epoch = await mlsStore.getGroupEpoch(deps.db, channelId);
         if (epoch == null) await mlsGroup.joinOrCreateChannelGroup(deps, channelId);
-        else await mlsGroup.catchupCommits(deps, channelId);
+        else {
+          await mlsGroup.catchupCommits(deps, channelId);
+          // Train 29 (C2): a device left in a private epoch-0 group repairs itself.
+          await mlsGroup.repairSplitChannelGroup(deps, channelId);
+        }
         return (await mlsStore.getGroupEpoch(deps.db, channelId)) != null;
       });
     } catch (err) {

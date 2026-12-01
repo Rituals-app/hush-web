@@ -360,22 +360,47 @@ async function createChannelMessage(deps, channelIdBytes, sigPriv, sigPub, credB
 // Group creation / join
 // ---------------------------------------------------------------------------
 
+/** @param {unknown} err */
+function isGroupExistsError(err) {
+  const msg = errorText(err);
+  return msg.includes('GroupAlreadyExists') || msg.includes('already exists');
+}
+
 /**
  * Create a new MLS group for a channel.
  * Called when the current user creates the channel (they are the initial member).
  * Stores GroupInfo on the server and records the epoch locally.
  *
+ * Rituals fork, train 29 (C1): two devices that reach a new channel together
+ * each create an epoch-0 group with the same id, and the server keeps one
+ * GroupInfo. After the PUT the creator reads the GroupInfo back: its own bytes
+ * mean it holds the group; other bytes mean another device's group is the
+ * group, so it drops its own and joins that one by external commit (then
+ * `groupInfoBytes` is null and `epoch` is the joined epoch). A failed read-back
+ * keeps today's behaviour (repairSplitChannelGroup looks again later).
+ *
  * @param {MlsDeps} deps
  * @param {string} channelId
- * @returns {Promise<{ groupInfoBytes: Uint8Array, epoch: number }>}
+ * @returns {Promise<{ groupInfoBytes: Uint8Array | null, epoch: number }>}
  */
 export async function createChannelGroup(deps, channelId) {
-  const { db, token, mlsStore, hushCrypto, api } = deps;
+  const { db, token, mlsStore, hushCrypto, api, baseUrl = '' } = deps;
   const { sigPriv, sigPub, credBytes } = getCredFields(deps);
   const channelIdBytes = channelIdToBytes(channelId);
 
   await mlsStore.preloadGroupState(db);
-  const result = await hushCrypto.createGroup(channelIdBytes, sigPriv, sigPub, credBytes);
+  let result;
+  try {
+    result = await hushCrypto.createGroup(channelIdBytes, sigPriv, sigPub, credBytes);
+  } catch (err) {
+    // Train 29: a create that died before its PUT leaves a local group and no
+    // epoch row. Drop that leftover and create once more.
+    if (!isGroupExistsError(err) || (await mlsStore.getGroupEpoch(db, channelId)) != null) throw err;
+    console.warn('[mlsGroup] mls_create_leftover_dropped', { channelId });
+    await mlsStore.deleteGroupStorage(db, channelIdBytes);
+    await mlsStore.preloadGroupState(db);
+    result = await hushCrypto.createGroup(channelIdBytes, sigPriv, sigPub, credBytes);
+  }
   await mlsStore.flushStorageCache(db);
 
   if (!result.groupInfoBytes || result.groupInfoBytes.length === 0) {
@@ -385,7 +410,26 @@ export async function createChannelGroup(deps, channelId) {
     );
   }
 
-  await api.putMLSGroupInfo(token, channelId, toBase64(result.groupInfoBytes), result.epoch);
+  const sent = toBase64(result.groupInfoBytes);
+  await api.putMLSGroupInfo(token, channelId, sent, result.epoch, baseUrl);
+
+  let kept = null;
+  try {
+    kept = await api.getMLSGroupInfo(token, channelId, baseUrl);
+  } catch (err) {
+    console.warn('[mlsGroup] mls_create_read_back_failed', { channelId, reason: errorText(err) });
+  }
+  if (kept?.groupInfo && kept.groupInfo !== sent) {
+    console.warn('[mlsGroup] mls_create_lost_race; joining the group the server kept', { channelId });
+    await mlsStore.deleteGroupStorage(db, channelIdBytes);
+    await joinChannelGroup(deps, channelId);
+    const joined = await mlsStore.getGroupEpoch(db, channelId);
+    if (joined == null) {
+      throw new Error(`[mlsGroup] channel ${channelId}: the server kept another group and the join stored no epoch`);
+    }
+    return { groupInfoBytes: null, epoch: joined };
+  }
+
   await mlsStore.setGroupEpoch(db, channelId, result.epoch);
 
   return { groupInfoBytes: result.groupInfoBytes, epoch: result.epoch };
@@ -478,14 +522,82 @@ export async function joinOrCreateChannelGroup(deps, channelId) {
     try {
       await createChannelGroup(deps, channelId);
     } catch (err) {
-      const msg = errorText(err);
-      if (msg.includes('GroupAlreadyExists') || msg.includes('already exists')) {
+      if (isGroupExistsError(err)) {
         // Race: another code path (e.g. ChannelList) already created this group.
         // The epoch may not be stored yet - let the other path finish.
+        // Train 29: createChannelGroup already dropped a leftover and created
+        // once more; this is reached only when that second create failed too.
         return;
       }
       throw err;
     }
+  }
+}
+
+// Rituals fork, train 29 (C2): repair a device left in a private epoch-0 group.
+const SIGNING_PUBLIC_KEY_BYTES = 32; // Ed25519 (ciphersuite 77)
+/** @type {Map<string, number>} channelId -> when the split check read the server (ms) */
+const splitCheckAt = new Map();
+
+/** Test seam: forget which channels the split check has read this page load. */
+export function resetSplitRepairBound() {
+  splitCheckAt.clear();
+}
+
+/**
+ * @param {Uint8Array} haystack
+ * @param {Uint8Array} needle
+ * @returns {boolean}
+ */
+function includesBytes(haystack, needle) {
+  outer: for (let i = 0; i + needle.length <= haystack.length; i++) {
+    for (let j = 0; j < needle.length; j++) {
+      if (haystack[i + j] !== needle[j]) continue outer;
+    }
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Train 29 (C2): a device that lost an epoch-0 create race before C1 existed
+ * holds a private group of one that nobody else can read. Run after
+ * catchupCommits, under the per-channel mutex the caller already holds.
+ *
+ * Acts only when the local epoch is 0, the server's GroupInfo is at epoch 0,
+ * and this device's signing public key is absent from those GroupInfo bytes
+ * (at epoch 0 the server's group has one leaf, its creator; a healthy creator's
+ * key is in the bytes and a joiner is at epoch >= 1). Then it drops the local
+ * group and joins the server's group by external commit. Anything else: no
+ * action. The server is read at most once per channel per page load (a failed
+ * read is not counted). Never throws.
+ *
+ * @param {MlsDeps} deps
+ * @param {string} channelId
+ * @returns {Promise<boolean>} true when it repaired and an epoch is stored
+ */
+export async function repairSplitChannelGroup(deps, channelId) {
+  if (splitCheckAt.has(channelId)) return false;
+  try {
+    const { db, token, mlsStore, api, baseUrl = '' } = deps;
+    const ownKey = deps.credential?.signingPublicKey;
+    if (!ownKey || ownKey.length !== SIGNING_PUBLIC_KEY_BYTES) return false;
+    if ((await mlsStore.getGroupEpoch(db, channelId)) !== 0) return false;
+
+    const info = await api.getMLSGroupInfo(token, channelId, baseUrl);
+    splitCheckAt.set(channelId, Date.now());
+    if (!info?.groupInfo || info.epoch == null || Number(info.epoch) !== 0) return false;
+    if (includesBytes(fromBase64(info.groupInfo), ownKey)) return false;
+
+    console.warn('[mlsGroup] mls_split_repair: dropping a private epoch-0 group and joining the server group', { channelId });
+    await mlsStore.deleteGroupStorage(db, channelIdToBytes(channelId));
+    await mlsStore.deleteGroupEpoch(db, channelId);
+    await joinChannelGroup(deps, channelId);
+    if ((await mlsStore.getGroupEpoch(db, channelId)) == null) throw new Error('the join stored no epoch');
+    return true;
+  } catch (err) {
+    console.warn('[mlsGroup] mls_split_check_failed', { channelId, reason: errorText(err) });
+    return false;
   }
 }
 
@@ -622,6 +734,8 @@ export async function encryptMessage(deps, channelId, plaintext) {
     await joinOrCreateChannelGroup(deps, channelId);
   } else {
     await catchupCommits(deps, channelId);
+    // Train 29 (C2): never send another line into a private split group.
+    await repairSplitChannelGroup(deps, channelId);
   }
 
   try {
