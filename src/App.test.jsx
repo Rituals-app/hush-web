@@ -224,6 +224,47 @@ describe('useSingleTab', () => {
     expect(result.current.isBlockedTab).toBe(true);
   });
 
+  it('an own-tab Space entry asks to close when a newer tab takes the session', async () => {
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    try {
+      const { result } = renderHook(() => realUseSingleTab({ preferThisTab: true, closeWhenReplaced: true }));
+      expect(result.current.isBlockedTab).toBe(false);
+
+      // A takeover older than this tab's own is ignored: nothing closes.
+      await act(async () => {
+        MockBroadcastChannel._instances[0].onmessage({ data: { type: 'session_takeover', tabId: 'older-tab', at: 1 } });
+      });
+      expect(result.current.isBlockedTab).toBe(false);
+      expect(close).not.toHaveBeenCalled();
+
+      await act(async () => {
+        MockBroadcastChannel._instances[0].onmessage({
+          data: { type: 'session_takeover', tabId: 'newer-tab', at: Date.now() + 60_000 },
+        });
+      });
+      expect(result.current.isBlockedTab).toBe(true);
+      expect(close).toHaveBeenCalledTimes(1);
+    } finally {
+      close.mockRestore();
+    }
+  });
+
+  it('a replaced tab stays open when it is not an own-tab Space entry', async () => {
+    const close = vi.spyOn(window, 'close').mockImplementation(() => {});
+    try {
+      const { result } = renderHook(() => realUseSingleTab({ preferThisTab: true }));
+      await act(async () => {
+        MockBroadcastChannel._instances[0].onmessage({
+          data: { type: 'session_takeover', tabId: 'newer-tab', at: Date.now() + 60_000 },
+        });
+      });
+      expect(result.current.isBlockedTab).toBe(true);
+      expect(close).not.toHaveBeenCalled();
+    } finally {
+      close.mockRestore();
+    }
+  });
+
   it('primary tab responds to ping with its own tabId', async () => {
     renderHook(() => realUseSingleTab());
 

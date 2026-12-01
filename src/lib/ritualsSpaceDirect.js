@@ -24,6 +24,10 @@ const MAX_ENTRIES = 200;
 export const DIRECT_RECOVERY_PLACEHOLDER =
   "This was sent before this device joined the conversation, so it can't be shown here.";
 
+/** Train 28: one line for a run of such lines in a direct Space. */
+export const DIRECT_RECOVERY_RUN_PLACEHOLDER =
+  "Earlier messages were sent before this device joined, so they can't be shown here.";
+
 function readAll() {
   try {
     const parsed = JSON.parse(window.localStorage.getItem(DIRECT_SPACES_KEY) || '{}');

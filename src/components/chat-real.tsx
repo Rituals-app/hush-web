@@ -57,10 +57,16 @@ import {
 } from "@/hooks/useAttachmentUploader"
 import type { AttachmentRef, GifRef, MessageEnvelopeV1 } from "@/lib/messageEnvelope"
 import { earlierMessagesElsewhereBefore } from "@/lib/ritualsSpaceLink"
-import { DIRECT_RECOVERY_PLACEHOLDER } from "@/lib/ritualsSpaceDirect"
+import {
+  DIRECT_RECOVERY_PLACEHOLDER,
+  DIRECT_RECOVERY_RUN_PLACEHOLDER,
+} from "@/lib/ritualsSpaceDirect"
 
 const RECOVERY_PLACEHOLDER =
   "Sent before this device joined the space. End-to-end encryption keeps it private."
+// Rituals fork (train 28): one line for a run of lines this device cannot read.
+const RECOVERY_RUN_PLACEHOLDER =
+  "Earlier messages were sent before this device joined the space. End-to-end encryption keeps them private."
 // Rituals fork: shown instead for a message sent before this device was linked
 // into a space that other people already shared (othersSeated). A message
 // after the link that fails to decrypt keeps the recovery copy.
@@ -237,16 +243,22 @@ export function RealChat({
       />
     ) : null
 
-  const groups = React.useMemo(() => groupConsecutive(messages), [messages])
-
   const messageBodyCtx = React.useMemo<MessageBodyContext>(
     () => ({
       getToken,
       baseUrl,
       earlierElsewhereBefore: earlierMessagesElsewhereBefore(serverId),
       recoveryPlaceholder: direct ? DIRECT_RECOVERY_PLACEHOLDER : RECOVERY_PLACEHOLDER,
+      recoveryRunPlaceholder: direct
+        ? DIRECT_RECOVERY_RUN_PLACEHOLDER
+        : RECOVERY_RUN_PLACEHOLDER,
     }),
     [getToken, baseUrl, serverId, direct]
+  )
+
+  const rows = React.useMemo(
+    () => buildChatRows(messages, messageBodyCtx.earlierElsewhereBefore),
+    [messages, messageBodyCtx.earlierElsewhereBefore]
   )
 
   const handleDragEnter = React.useCallback((event: React.DragEvent) => {
@@ -322,13 +334,26 @@ export function RealChat({
             </Empty>
           ) : (
             <>
-              {groups
+              {rows
                 .slice()
                 .reverse()
-                .map((group, revIdx, reversed) => {
+                .map((row, revIdx, reversed) => {
                   const showDateSep =
                     revIdx === reversed.length - 1 ||
-                    reversed[revIdx + 1].dateKey !== group.dateKey
+                    reversed[revIdx + 1].dateKey !== row.dateKey
+                  if (row.type === "unreadable") {
+                    return (
+                      <React.Fragment key={`unreadable:${row.head.id}`}>
+                        <UnreadableRunRow run={row} />
+                        {showDateSep ? (
+                          <DateSeparator
+                            label={formatDateLabel(row.head.timestamp)}
+                          />
+                        ) : null}
+                      </React.Fragment>
+                    )
+                  }
+                  const group = row
                   return (
                     <React.Fragment key={group.head.id}>
                       {group.followups
@@ -587,10 +612,27 @@ function useLocalObjectUrl(file: File): string | null {
 }
 
 interface MessageGroup {
+  type: "group"
   dateKey: string
   head: ChatMessage
   followups: ChatMessage[]
 }
+
+/** Why a line cannot be shown: sent before this device was linked into the
+ *  space ("linked"), or before this device joined it ("recovery"). */
+type UnreadableReason = "linked" | "recovery"
+
+/** Rituals fork (train 28): two or more consecutive lines this device cannot
+ *  read, for the same reason, drawn as one quiet row. */
+interface UnreadableRun {
+  type: "unreadable"
+  dateKey: string
+  head: ChatMessage
+  messages: ChatMessage[]
+  reason: UnreadableReason
+}
+
+type ChatRow = MessageGroup | UnreadableRun
 
 const FIVE_MIN_MS = 5 * 60 * 1000
 
@@ -607,10 +649,74 @@ function groupConsecutive(messages: ChatMessage[]): MessageGroup[] {
     if (last && sameDay && sameSender && inWindow && noPending) {
       last.followups.push(m)
     } else {
-      groups.push({ dateKey: toDateKey(m.timestamp), head: m, followups: [] })
+      groups.push({
+        type: "group",
+        dateKey: toDateKey(m.timestamp),
+        head: m,
+        followups: [],
+      })
     }
   }
   return groups
+}
+
+function unreadableReason(
+  m: ChatMessage,
+  earlierElsewhereBefore: number | null
+): UnreadableReason | null {
+  if (m.pending || m.failed) return null
+  if (!m.decryptionFailed && m.envelope) return null
+  return earlierElsewhereBefore != null && m.timestamp < earlierElsewhereBefore
+    ? "linked"
+    : "recovery"
+}
+
+/**
+ * Rituals fork (train 28): the rows of the list, oldest first. Computed at
+ * render time from the loaded messages, never kept in state, so a run split
+ * across history pages merges once both pages are loaded and a line that
+ * later decrypts leaves its run. A run of one stays an ordinary message with
+ * today's single-line words. Readable groups never span a run.
+ */
+export function buildChatRows(
+  messages: ChatMessage[],
+  earlierElsewhereBefore: number | null
+): ChatRow[] {
+  const rows: ChatRow[] = []
+  let segment: ChatMessage[] = []
+  const flush = () => {
+    if (segment.length > 0) rows.push(...groupConsecutive(segment))
+    segment = []
+  }
+  let i = 0
+  while (i < messages.length) {
+    const reason = unreadableReason(messages[i], earlierElsewhereBefore)
+    let end = i + 1
+    if (reason) {
+      while (
+        end < messages.length &&
+        unreadableReason(messages[end], earlierElsewhereBefore) === reason
+      ) {
+        end += 1
+      }
+    }
+    if (reason && end - i > 1) {
+      flush()
+      const run = messages.slice(i, end)
+      rows.push({
+        type: "unreadable",
+        dateKey: toDateKey(run[0].timestamp),
+        head: run[0],
+        messages: run,
+        reason,
+      })
+    } else {
+      segment.push(messages[i])
+    }
+    i = end
+  }
+  flush()
+  return rows
 }
 
 function toDateKey(ts: number): string {
@@ -762,9 +868,31 @@ interface MessageBodyContext {
   baseUrl: string
   earlierElsewhereBefore: number | null
   recoveryPlaceholder: string
+  recoveryRunPlaceholder: string
 }
 
 const MessageBodyContext = React.createContext<MessageBodyContext | null>(null)
+
+function UnreadableRunRow({ run }: { run: UnreadableRun }) {
+  const ctx = React.useContext(MessageBodyContext)
+  const label =
+    run.reason === "linked"
+      ? LINKED_PLACEHOLDER
+      : ctx?.recoveryRunPlaceholder ?? RECOVERY_RUN_PLACEHOLDER
+  return (
+    <ChatEvent
+      data-unreadable-run={run.messages.length}
+      className="relative rounded-md py-1"
+    >
+      <ChatEventAddon />
+      <ChatEventBody>
+        <ChatEventContent>
+          <span className="text-sm italic text-muted-foreground">{label}</span>
+        </ChatEventContent>
+      </ChatEventBody>
+    </ChatEvent>
+  )
+}
 
 function MessageBody({ message }: { message: ChatMessage }) {
   const ctx = React.useContext(MessageBodyContext)
