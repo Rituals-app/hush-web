@@ -79,12 +79,13 @@ interface ChannelViewProps {
    *  while still living inside the shared header shell. */
   headerIcon?: React.ReactNode
   /** Rituals fork (train 27): a conversation between two friends. No
-   *  channel header (no name, no hash, no members button) and no channel
-   *  sidebar trigger. */
+   *  channel header (no name, no hash, no members button). On a wide screen
+   *  the channel sidebar is always shown, so nothing replaces the header. */
   direct?: boolean
   /** In a direct conversation on a narrow screen the channel sidebar (which
-   *  holds the call) is reached only through the header's trigger, so a
-   *  minimal row keeps just this call control. */
+   *  holds the call, settings and the About · Source notice) is reached only
+   *  through the header's trigger, so a minimal row keeps a "Space menu"
+   *  control and, with a voice channel, this call control. */
   directCall?: { label: string; onClick: () => void } | null
 }
 
@@ -136,20 +137,26 @@ export function ChannelView({
     <div className="flex h-full min-h-0 w-full">
       <div className="flex h-full min-w-0 flex-1 flex-col">
       {direct ? (
-        isMobile && directCall ? (
+        isMobile ? (
+          // On a narrow screen the channel sidebar (Space settings, the
+          // About · Source notice, the voice channel) opens only from here:
+          // a menu control and, when the Space has a voice channel, the call.
           <div
-            className="flex h-11 shrink-0 items-center justify-end px-3 text-muted-foreground"
+            className="flex h-11 shrink-0 items-center justify-between px-3 text-muted-foreground"
             data-direct-call-row=""
           >
-            <button
-              type="button"
-              onClick={directCall.onClick}
-              className="flex size-8 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground"
-              aria-label={directCall.label}
-              title={directCall.label}
-            >
-              <PhoneIcon className="size-4" />
-            </button>
+            <SidebarTrigger className="shrink-0" aria-label="Space menu" title="Space menu" />
+            {directCall ? (
+              <button
+                type="button"
+                onClick={directCall.onClick}
+                className="flex size-8 items-center justify-center rounded-md transition-colors hover:bg-muted hover:text-foreground"
+                aria-label={directCall.label}
+                title={directCall.label}
+              >
+                <PhoneIcon className="size-4" />
+              </button>
+            ) : null}
           </div>
         ) : null
       ) : (

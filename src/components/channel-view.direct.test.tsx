@@ -88,25 +88,28 @@ describe("ChannelView direct mode", () => {
     expect(screen.getByText("chat body")).toBeTruthy()
   })
 
-  it("a conversation on a narrow screen keeps only a call button, no trigger", () => {
+  it("a conversation on a narrow screen keeps a Space menu and a call button, no name", () => {
     mobile.current = true
     const onClick = vi.fn()
     const { container } = view({ direct: true, directCall: { label: "Call Maya", onClick } })
     expect(container.querySelector("header")).toBeNull()
-    expect(container.querySelector("[data-sidebar='trigger']")).toBeNull()
     expect(screen.queryByText("general")).toBeNull()
     const call = screen.getByLabelText("Call Maya")
     fireEvent.click(call)
     expect(onClick).toHaveBeenCalledTimes(1)
+    // The channel sidebar (settings, About · Source) stays reachable.
+    const menu = screen.getByLabelText("Space menu")
+    expect(menu.getAttribute("data-sidebar")).toBe("trigger")
     const row = container.querySelector("[data-direct-call-row]")
-    expect(row?.textContent).toBe("")
+    expect(row?.querySelectorAll("button").length).toBe(2)
   })
 
-  it("a conversation with no voice channel shows no row at all", () => {
+  it("a conversation with no voice channel still keeps the Space menu on a narrow screen", () => {
     mobile.current = true
     const { container } = view({ direct: true, directCall: null })
-    expect(container.querySelector("[data-direct-call-row]")).toBeNull()
     expect(container.querySelector("header")).toBeNull()
+    expect(screen.getByLabelText("Space menu")).toBeTruthy()
+    expect(container.querySelector("[data-direct-call-row]")?.querySelectorAll("button").length).toBe(1)
   })
 })
 

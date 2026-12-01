@@ -1257,7 +1257,8 @@ export function AuthenticatedApp() {
     : undefined
   // The call lives in the channel sidebar (the Space's voice channel). On a
   // narrow screen that sidebar opens only from the header's trigger, which a
-  // conversation does not show, so the conversation keeps one call button.
+  // conversation does not show, so its narrow row keeps a menu control and
+  // one call button.
   const directVoiceChannel = isDirect
     ? channels.find((c) => c.kind === "voice") ?? null
     : null
