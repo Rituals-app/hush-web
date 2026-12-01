@@ -316,7 +316,7 @@ export function RealChat({
                   </svg>
                 </EmptyMedia>
                 <EmptyDescription>
-                  no messages yet, start the conversation
+                  {direct ? "No messages yet." : "no messages yet, start the conversation"}
                 </EmptyDescription>
               </EmptyHeader>
             </Empty>
