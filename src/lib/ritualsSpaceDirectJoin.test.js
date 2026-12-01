@@ -380,7 +380,7 @@ describe('quiet joiner', () => {
 });
 
 describe('joinSpaceTextGroup', () => {
-  function fakeDeps({ epochBefore = null, epochAfter = 7, credential = { id: 'cred' }, join } = {}) {
+  function fakeDeps({ epochBefore = null, epochAfter = 7, credential = { id: 'cred' }, join, repaired = false, catchup } = {}) {
     let epoch = epochBefore;
     const mlsStore = {
       openStore: vi.fn(async () => ({ db: true })),
@@ -389,7 +389,11 @@ describe('joinSpaceTextGroup', () => {
     };
     const mlsGroup = {
       joinOrCreateChannelGroup: vi.fn(join ?? (async () => { epoch = epochAfter; })),
-      catchupCommits: vi.fn(),
+      catchupCommits: vi.fn(catchup ?? (async () => {})),
+      repairSplitChannelGroup: vi.fn(async () => {
+        if (repaired) epoch = 1;
+        return repaired;
+      }),
     };
     return { mlsStore, mlsGroup, hushCrypto: {}, api: {} };
   }
@@ -404,10 +408,39 @@ describe('joinSpaceTextGroup', () => {
     expect(deps.mlsGroup.catchupCommits).not.toHaveBeenCalled();
   });
 
-  it('leaves a group this device already holds alone', async () => {
+  it('a group this device already holds: catch-up, then the split check; already when nothing was repaired', async () => {
     const deps = fakeDeps({ epochBefore: 3 });
     expect(await joinSpaceTextGroup({ ...input, _deps: deps })).toBe('already');
     expect(deps.mlsGroup.joinOrCreateChannelGroup).not.toHaveBeenCalled();
+    expect(deps.mlsGroup.catchupCommits).toHaveBeenCalledTimes(1);
+    expect(deps.mlsGroup.repairSplitChannelGroup).toHaveBeenCalledTimes(1);
+    expect(deps.mlsGroup.repairSplitChannelGroup.mock.calls[0][1]).toBe('ch-1');
+    expect(deps.mlsGroup.repairSplitChannelGroup.mock.calls[0][0]).toMatchObject({ token: 'jwt', baseUrl: 'http://127.0.0.1' });
+    expect(deps.mlsGroup.catchupCommits.mock.invocationCallOrder[0])
+      .toBeLessThan(deps.mlsGroup.repairSplitChannelGroup.mock.invocationCallOrder[0]);
+  });
+
+  it('train 29: answers joined when the split check repaired a held group', async () => {
+    const deps = fakeDeps({ epochBefore: 0, repaired: true });
+    expect(await joinSpaceTextGroup({ ...input, _deps: deps })).toBe('joined');
+    expect(deps.mlsGroup.joinOrCreateChannelGroup).not.toHaveBeenCalled();
+  });
+
+  it('train 29: a failed catch-up on a held group skips the split check and still answers already', async () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    try {
+      const deps = fakeDeps({ epochBefore: 0, catchup: async () => { throw new Error('offline'); } });
+      expect(await joinSpaceTextGroup({ ...input, _deps: deps })).toBe('already');
+      expect(deps.mlsGroup.repairSplitChannelGroup).not.toHaveBeenCalled();
+    } finally {
+      warn.mockRestore();
+    }
+  });
+
+  it('train 29: a fresh join never runs the split check', async () => {
+    const deps = fakeDeps();
+    expect(await joinSpaceTextGroup({ ...input, _deps: deps })).toBe('joined');
+    expect(deps.mlsGroup.repairSplitChannelGroup).not.toHaveBeenCalled();
   });
 
   it('rejects without a credential, and when no epoch is stored afterwards', async () => {

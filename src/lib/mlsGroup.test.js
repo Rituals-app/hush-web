@@ -24,6 +24,9 @@ import {
   catchupCommits,
   leaveAllChannelGroups,
   resetEvictionRejoinBound,
+  joinOrCreateChannelGroup,
+  repairSplitChannelGroup,
+  resetSplitRepairBound,
 } from './mlsGroup.js';
 import 'fake-indexeddb/auto';
 import { setTranscriptCache, getTranscriptEntry, clearTranscriptCache } from './transcriptVault';
@@ -160,6 +163,7 @@ describe('createChannelGroup', () => {
       'ch-1',
       expect.any(String), // base64 groupInfoBytes
       0,                  // epoch from mock
+      '',                 // deps.baseUrl (train 29: passed through)
     );
   });
 
@@ -861,5 +865,454 @@ describe('catchupCommits', () => {
       100,
       '',
     );
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Train 29: a new conversation never splits (C1), a split one repairs (C2)
+// ---------------------------------------------------------------------------
+
+const b64 = (bytes) => btoa(String.fromCharCode(...bytes));
+const chBytes = (channelId) => new TextEncoder().encode(channelId);
+// 32-byte Ed25519 signing public keys (fixtures).
+const OWN_KEY = Uint8Array.from({ length: 32 }, (_, i) => 200 - i);
+const OTHER_KEY = Uint8Array.from({ length: 32 }, (_, i) => 100 + i);
+// A GroupInfo-shaped fixture: opaque bytes with the given leaf keys inside.
+function groupInfoBlob(...keys) {
+  return new Uint8Array([0, 1, 0, 4, 9, 9, ...keys.flatMap((k) => [0x20, ...k]), 7, 7]);
+}
+// An epoch row that the mocks really keep, plus deleteGroupStorage.
+function useEpochRow(deps, initial) {
+  let epoch = initial;
+  deps.mlsStore.getGroupEpoch = vi.fn(async () => epoch);
+  deps.mlsStore.setGroupEpoch = vi.fn(async (_db, _ch, e) => { epoch = e; });
+  deps.mlsStore.deleteGroupEpoch = vi.fn(async () => { epoch = null; });
+  deps.mlsStore.deleteGroupStorage = vi.fn().mockResolvedValue(11);
+}
+const order = (fn, i = 0) => fn.mock.invocationCallOrder[i];
+const warnLines = (spy, tag) => spy.mock.calls.filter((c) => String(c[0]).includes(tag));
+
+describe('createChannelGroup read-back (train 29, C1)', () => {
+  let deps;
+  let warn;
+
+  beforeEach(() => {
+    deps = makeDeps();
+    useEpochRow(deps, null);
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    return () => warn.mockRestore();
+  });
+
+  it('same bytes: it holds the group and stores epoch 0', async () => {
+    const result = await createChannelGroup(deps, 'ch-1');
+
+    expect(deps.api.getMLSGroupInfo).toHaveBeenCalledWith('test-token', 'ch-1', '');
+    expect(order(deps.api.putMLSGroupInfo)).toBeLessThan(order(deps.api.getMLSGroupInfo));
+    expect(order(deps.api.getMLSGroupInfo)).toBeLessThan(order(deps.mlsStore.setGroupEpoch));
+    expect(deps.mlsStore.setGroupEpoch).toHaveBeenCalledWith(deps.db, 'ch-1', 0);
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+    expect(result.epoch).toBe(0);
+    expect(Array.from(result.groupInfoBytes)).toEqual([1, 2, 3]);
+  });
+
+  it('different bytes: drops its own group, joins the kept one by external commit, never stores epoch 0', async () => {
+    deps.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64([9, 9, 9]), epoch: 0 });
+
+    const result = await createChannelGroup(deps, 'ch-1');
+
+    expect(deps.mlsStore.deleteGroupStorage).toHaveBeenCalledWith(deps.db, chBytes('ch-1'));
+    expect(order(deps.mlsStore.deleteGroupStorage)).toBeLessThan(order(deps.hushCrypto.joinGroupExternal));
+    expect(Array.from(deps.hushCrypto.joinGroupExternal.mock.calls[0][0])).toEqual([9, 9, 9]);
+    expect(deps.api.postMLSCommit.mock.calls[0][4]).toBe(1);
+    expect(deps.mlsStore.setGroupEpoch.mock.calls.map((c) => c[2])).toEqual([2]);
+    expect(result).toEqual({ groupInfoBytes: null, epoch: 2 });
+    expect(warnLines(warn, 'mls_create_lost_race')).toHaveLength(1);
+  });
+
+  it('different bytes and the join stores no epoch: rejects and stores nothing', async () => {
+    deps.api.getMLSGroupInfo
+      .mockResolvedValueOnce({ groupInfo: b64([9, 9, 9]), epoch: 0 })
+      .mockResolvedValueOnce(null);
+
+    await expect(createChannelGroup(deps, 'ch-1')).rejects.toThrow(/server kept another group/);
+    expect(deps.mlsStore.deleteGroupStorage).toHaveBeenCalledTimes(1);
+    expect(deps.mlsStore.setGroupEpoch).not.toHaveBeenCalled();
+  });
+
+  it('a failed read-back keeps today\'s behaviour: epoch 0 is stored', async () => {
+    deps.api.getMLSGroupInfo.mockRejectedValue(Object.assign(new Error('Failed to fetch'), { status: 503 }));
+
+    const result = await createChannelGroup(deps, 'ch-1');
+
+    expect(result.epoch).toBe(0);
+    expect(deps.mlsStore.setGroupEpoch).toHaveBeenCalledWith(deps.db, 'ch-1', 0);
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+    expect(warnLines(warn, 'mls_create_read_back_failed')).toHaveLength(1);
+  });
+
+  it('a read-back that answers nothing stores epoch 0', async () => {
+    deps.api.getMLSGroupInfo.mockResolvedValue(null);
+
+    await createChannelGroup(deps, 'ch-1');
+
+    expect(deps.mlsStore.setGroupEpoch).toHaveBeenCalledWith(deps.db, 'ch-1', 0);
+    expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+  });
+
+  it('sends the PUT and the read-back to deps.baseUrl', async () => {
+    deps.baseUrl = 'https://space.example';
+
+    await createChannelGroup(deps, 'ch-1');
+
+    expect(deps.api.putMLSGroupInfo.mock.calls[0][4]).toBe('https://space.example');
+    expect(deps.api.getMLSGroupInfo).toHaveBeenCalledWith('test-token', 'ch-1', 'https://space.example');
+  });
+
+  it('a leftover group with no epoch row is dropped and created once more', async () => {
+    deps.hushCrypto.createGroup.mockRejectedValueOnce(new Error('MlsGroup::new_with_group_id failed: GroupAlreadyExists'));
+
+    const result = await createChannelGroup(deps, 'ch-1');
+
+    expect(deps.hushCrypto.createGroup).toHaveBeenCalledTimes(2);
+    expect(deps.mlsStore.deleteGroupStorage).toHaveBeenCalledWith(deps.db, chBytes('ch-1'));
+    expect(order(deps.mlsStore.deleteGroupStorage)).toBeLessThan(order(deps.hushCrypto.createGroup, 1));
+    expect(order(deps.mlsStore.deleteGroupStorage)).toBeLessThan(order(deps.mlsStore.preloadGroupState, 1));
+    expect(deps.api.putMLSGroupInfo).toHaveBeenCalledTimes(1);
+    expect(deps.api.getMLSGroupInfo).toHaveBeenCalledTimes(1);
+    expect(deps.mlsStore.setGroupEpoch).toHaveBeenCalledWith(deps.db, 'ch-1', 0);
+    expect(result.epoch).toBe(0);
+    expect(warnLines(warn, 'mls_create_leftover_dropped')).toHaveLength(1);
+  });
+
+  it('retries the leftover create once only; joinOrCreateChannelGroup still swallows the second failure', async () => {
+    const exists = () => new Error('MlsGroup::new_with_group_id failed: GroupAlreadyExists');
+    deps.hushCrypto.createGroup.mockRejectedValueOnce(exists()).mockRejectedValueOnce(exists());
+    await expect(createChannelGroup(deps, 'ch-1')).rejects.toThrow(/GroupAlreadyExists/);
+    expect(deps.hushCrypto.createGroup).toHaveBeenCalledTimes(2);
+    expect(deps.api.putMLSGroupInfo).not.toHaveBeenCalled();
+
+    deps.hushCrypto.createGroup.mockReset().mockRejectedValue(exists());
+    deps.api.getMLSGroupInfo.mockResolvedValue(null);
+    await expect(joinOrCreateChannelGroup(deps, 'ch-1')).resolves.toBeUndefined();
+    expect(deps.hushCrypto.createGroup).toHaveBeenCalledTimes(2);
+    expect(await deps.mlsStore.getGroupEpoch(deps.db, 'ch-1')).toBeNull();
+  });
+
+  it('an exists error while an epoch row exists propagates and drops nothing', async () => {
+    useEpochRow(deps, 0);
+    deps.hushCrypto.createGroup.mockRejectedValueOnce(new Error('GroupAlreadyExists'));
+
+    await expect(createChannelGroup(deps, 'ch-1')).rejects.toThrow('GroupAlreadyExists');
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.createGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it('any other create error propagates unchanged', async () => {
+    deps.hushCrypto.createGroup.mockRejectedValueOnce(new Error('WASM boom'));
+
+    await expect(createChannelGroup(deps, 'ch-1')).rejects.toThrow('WASM boom');
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.createGroup).toHaveBeenCalledTimes(1);
+  });
+
+  it('joinOrCreateChannelGroup: the creator whose bytes the server kept stores epoch 0', async () => {
+    deps.api.getMLSGroupInfo
+      .mockResolvedValueOnce(null) // nothing on the server yet
+      .mockResolvedValueOnce({ groupInfo: b64([1, 2, 3]), epoch: 0 }); // read-back: its own bytes
+
+    await joinOrCreateChannelGroup(deps, 'ch-1');
+
+    expect(deps.mlsStore.setGroupEpoch.mock.calls.map((c) => c[2])).toEqual([0]);
+    expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+  });
+
+  it('joinOrCreateChannelGroup: the creator whose bytes the server did not keep joins the kept group', async () => {
+    deps.api.getMLSGroupInfo
+      .mockResolvedValueOnce(null)
+      .mockResolvedValue({ groupInfo: b64([9, 9, 9]), epoch: 0 });
+
+    await joinOrCreateChannelGroup(deps, 'ch-1');
+
+    expect(deps.mlsStore.setGroupEpoch.mock.calls.map((c) => c[2])).toEqual([2]);
+    expect(deps.hushCrypto.joinGroupExternal).toHaveBeenCalledTimes(1);
+  });
+
+  describe('refinement: a later epoch that already holds this device', () => {
+    beforeEach(() => {
+      deps.credential = { ...makeCredential(), signingPublicKey: OWN_KEY };
+    });
+
+    it('epoch 1 with this device\'s key: keeps the group, stores epoch 0, then catches up once', async () => {
+      deps.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(groupInfoBlob(OWN_KEY, OTHER_KEY)), epoch: 1 });
+      deps.api.getMLSCommitsSinceEpoch.mockResolvedValue({ commits: [{ commitBytes: b64([5, 5, 5]), epoch: 1 }] });
+      deps.hushCrypto.processMessage.mockResolvedValueOnce({ type: 'commit', plaintext: null, epoch: 1 });
+
+      const result = await createChannelGroup(deps, 'ch-1');
+
+      expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+      expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+      expect(deps.api.postMLSCommit).not.toHaveBeenCalled();
+      expect(deps.mlsStore.setGroupEpoch.mock.calls.map((c) => c[2])).toEqual([0, 1]);
+      expect(deps.api.getMLSCommitsSinceEpoch).toHaveBeenCalledTimes(1);
+      expect(deps.api.getMLSCommitsSinceEpoch).toHaveBeenCalledWith('test-token', 'ch-1', 0, 100, '');
+      expect(order(deps.mlsStore.setGroupEpoch, 0)).toBeLessThan(order(deps.api.getMLSCommitsSinceEpoch));
+      expect(Array.from(deps.hushCrypto.processMessage.mock.calls[0][4])).toEqual([5, 5, 5]);
+      expect(Array.from(result.groupInfoBytes)).toEqual([1, 2, 3]);
+      expect(result.epoch).toBe(1);
+      expect(warnLines(warn, 'mls_create_already_joined')).toHaveLength(1);
+      expect(warnLines(warn, 'mls_create_lost_race')).toHaveLength(0);
+    });
+
+    it('a failing catch-up does not fail the create; epoch 0 stays stored', async () => {
+      deps.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(groupInfoBlob(OWN_KEY, OTHER_KEY)), epoch: 1 });
+      deps.api.getMLSCommitsSinceEpoch.mockRejectedValue(new Error('Failed to fetch'));
+
+      const result = await createChannelGroup(deps, 'ch-1');
+
+      expect(result.epoch).toBe(0);
+      expect(Array.from(result.groupInfoBytes)).toEqual([1, 2, 3]);
+      expect(deps.mlsStore.setGroupEpoch.mock.calls.map((c) => c[2])).toEqual([0]);
+      expect(await deps.mlsStore.getGroupEpoch(deps.db, 'ch-1')).toBe(0);
+      expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+      expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+    });
+
+    it('epoch 1 WITHOUT this device\'s key: drops and joins as before', async () => {
+      deps.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(groupInfoBlob(OTHER_KEY)), epoch: 1 });
+
+      const result = await createChannelGroup(deps, 'ch-1');
+
+      expect(deps.mlsStore.deleteGroupStorage).toHaveBeenCalledWith(deps.db, chBytes('ch-1'));
+      expect(deps.hushCrypto.joinGroupExternal).toHaveBeenCalledTimes(1);
+      expect(deps.api.getMLSCommitsSinceEpoch).not.toHaveBeenCalled();
+      expect(deps.mlsStore.setGroupEpoch.mock.calls.map((c) => c[2])).toEqual([2]);
+      expect(result).toEqual({ groupInfoBytes: null, epoch: 2 });
+      expect(warnLines(warn, 'mls_create_lost_race')).toHaveLength(1);
+      expect(warnLines(warn, 'mls_create_already_joined')).toHaveLength(0);
+    });
+
+    it('epoch 0 bytes that are not mine are never mine, even with my key inside: drop and join', async () => {
+      deps.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(groupInfoBlob(OWN_KEY)), epoch: 0 });
+
+      const result = await createChannelGroup(deps, 'ch-1');
+
+      expect(deps.mlsStore.deleteGroupStorage).toHaveBeenCalledTimes(1);
+      expect(deps.hushCrypto.joinGroupExternal).toHaveBeenCalledTimes(1);
+      expect(deps.mlsStore.setGroupEpoch.mock.calls.map((c) => c[2])).toEqual([2]);
+      expect(result).toEqual({ groupInfoBytes: null, epoch: 2 });
+      expect(warnLines(warn, 'mls_create_already_joined')).toHaveLength(0);
+    });
+
+    it('a missing or non-numeric server epoch never takes the keep path', async () => {
+      for (const epoch of [undefined, null, 'one']) {
+        const d = makeDeps({ credential: { ...makeCredential(), signingPublicKey: OWN_KEY } });
+        useEpochRow(d, null);
+        d.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(groupInfoBlob(OWN_KEY)), epoch });
+
+        await createChannelGroup(d, 'ch-1');
+
+        expect(d.mlsStore.deleteGroupStorage).toHaveBeenCalledTimes(1);
+        expect(d.hushCrypto.joinGroupExternal).toHaveBeenCalledTimes(1);
+      }
+      expect(warnLines(warn, 'mls_create_already_joined')).toHaveLength(0);
+    });
+
+    it('a signing key of the wrong length never takes the keep path', async () => {
+      for (const key of [OWN_KEY.slice(0, 31), Uint8Array.from([...OWN_KEY, 1])]) {
+        const d = makeDeps({ credential: { ...makeCredential(), signingPublicKey: key } });
+        useEpochRow(d, null);
+        // The blob contains the key bytes (the 31-byte prefix, or all 33).
+        d.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(groupInfoBlob(key)), epoch: 1 });
+
+        const result = await createChannelGroup(d, 'ch-1');
+
+        expect(d.mlsStore.deleteGroupStorage).toHaveBeenCalledTimes(1);
+        expect(d.hushCrypto.joinGroupExternal).toHaveBeenCalledTimes(1);
+        expect(d.api.getMLSCommitsSinceEpoch).not.toHaveBeenCalled();
+        expect(result.groupInfoBytes).toBeNull();
+      }
+      expect(warnLines(warn, 'mls_create_already_joined')).toHaveLength(0);
+    });
+  });
+});
+
+describe('repairSplitChannelGroup (train 29, C2)', () => {
+  let deps;
+  let warn;
+
+  beforeEach(() => {
+    deps = makeDeps({ credential: { ...makeCredential(), signingPublicKey: OWN_KEY } });
+    useEpochRow(deps, 0);
+    resetSplitRepairBound();
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    return () => warn.mockRestore();
+  });
+
+  const serverHas = (blob, epoch = 0) =>
+    deps.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(blob), epoch });
+
+  it('the loser of a split (epoch 0 here and there, own key absent) drops its group and joins', async () => {
+    // A near miss (31 of the 32 bytes) is still "absent".
+    const blob = groupInfoBlob(OTHER_KEY, OWN_KEY.slice(0, 31));
+    serverHas(blob);
+
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(true);
+
+    expect(deps.api.getMLSGroupInfo.mock.calls[0]).toEqual(['test-token', 'ch-9', '']);
+    expect(deps.mlsStore.deleteGroupStorage).toHaveBeenCalledWith(deps.db, chBytes('ch-9'));
+    expect(deps.mlsStore.deleteGroupEpoch).toHaveBeenCalledWith(deps.db, 'ch-9');
+    expect(order(deps.mlsStore.deleteGroupStorage)).toBeLessThan(order(deps.hushCrypto.joinGroupExternal));
+    expect(order(deps.mlsStore.deleteGroupEpoch)).toBeLessThan(order(deps.hushCrypto.joinGroupExternal));
+    expect(Array.from(deps.hushCrypto.joinGroupExternal.mock.calls[0][0])).toEqual(Array.from(blob));
+    expect(deps.hushCrypto.createGroup).not.toHaveBeenCalled();
+    expect(deps.mlsStore.setGroupEpoch).toHaveBeenCalledWith(deps.db, 'ch-9', 2);
+    expect(warnLines(warn, 'mls_split_repair')).toHaveLength(1);
+  });
+
+  it('passes deps.baseUrl to its GroupInfo read', async () => {
+    deps.baseUrl = 'https://space.example';
+    serverHas(groupInfoBlob(OWN_KEY));
+    await repairSplitChannelGroup(deps, 'ch-9');
+    expect(deps.api.getMLSGroupInfo).toHaveBeenCalledWith('test-token', 'ch-9', 'https://space.example');
+  });
+
+  it('a healthy creator (own key in the server bytes) is left alone', async () => {
+    serverHas(groupInfoBlob(OWN_KEY));
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(false);
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+    expect(deps.mlsStore.deleteGroupEpoch).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+    expect(warn).not.toHaveBeenCalled();
+  });
+
+  it('a joiner at epoch 1 is left alone without a server read', async () => {
+    useEpochRow(deps, 1);
+    serverHas(groupInfoBlob(OTHER_KEY), 1);
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(false);
+    expect(deps.api.getMLSGroupInfo).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+  });
+
+  it('no local epoch row: no action', async () => {
+    useEpochRow(deps, null);
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(false);
+    expect(deps.api.getMLSGroupInfo).not.toHaveBeenCalled();
+  });
+
+  it('the server ahead (epoch 1) is left to catch-up: no action', async () => {
+    serverHas(groupInfoBlob(OTHER_KEY), 1);
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(false);
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+  });
+
+  it('no server row: no action', async () => {
+    deps.api.getMLSGroupInfo.mockResolvedValue(null);
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(false);
+    deps.api.getMLSGroupInfo.mockResolvedValue({ epoch: 0 });
+    resetSplitRepairBound();
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(false);
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+  });
+
+  it('a network failure is swallowed (no action, no throw) and does not use up the page-load check', async () => {
+    deps.api.getMLSGroupInfo.mockRejectedValueOnce(new Error('Failed to fetch'));
+    await expect(repairSplitChannelGroup(deps, 'ch-9')).resolves.toBe(false);
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+    expect(warnLines(warn, 'mls_split_check_failed')).toHaveLength(1);
+
+    serverHas(groupInfoBlob(OWN_KEY));
+    await repairSplitChannelGroup(deps, 'ch-9');
+    expect(deps.api.getMLSGroupInfo).toHaveBeenCalledTimes(2);
+  });
+
+  it('a failing local epoch read is swallowed', async () => {
+    deps.mlsStore.getGroupEpoch.mockRejectedValueOnce(new Error('idb closed'));
+    await expect(repairSplitChannelGroup(deps, 'ch-9')).resolves.toBe(false);
+  });
+
+  it('a join that fails after the drop is swallowed and reported false', async () => {
+    serverHas(groupInfoBlob(OTHER_KEY));
+    deps.api.postMLSCommit.mockRejectedValue(Object.assign(new Error('postMLSCommit 500'), { status: 500 }));
+    await expect(repairSplitChannelGroup(deps, 'ch-9')).resolves.toBe(false);
+    expect(deps.mlsStore.deleteGroupStorage).toHaveBeenCalledTimes(1);
+    expect(warnLines(warn, 'mls_split_check_failed')).toHaveLength(1);
+  });
+
+  it('reads the server at most once per channel per page load', async () => {
+    serverHas(groupInfoBlob(OWN_KEY));
+    await repairSplitChannelGroup(deps, 'ch-9');
+    await repairSplitChannelGroup(deps, 'ch-9');
+    expect(deps.api.getMLSGroupInfo).toHaveBeenCalledTimes(1);
+
+    await repairSplitChannelGroup(deps, 'ch-other');
+    expect(deps.api.getMLSGroupInfo).toHaveBeenCalledTimes(2);
+
+    resetSplitRepairBound(); // a new page load
+    await repairSplitChannelGroup(deps, 'ch-9');
+    expect(deps.api.getMLSGroupInfo).toHaveBeenCalledTimes(3);
+  });
+
+  it('repairs at most once per channel per page load', async () => {
+    serverHas(groupInfoBlob(OTHER_KEY));
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(true);
+    useEpochRow(deps, 0); // even if it somehow sat at epoch 0 again
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(false);
+    expect(deps.hushCrypto.joinGroupExternal).toHaveBeenCalledTimes(1);
+  });
+
+  it('without a 32-byte signing key it cannot judge: no action, no read', async () => {
+    deps.credential = makeCredential(); // 1-byte fixture key
+    serverHas(groupInfoBlob(OTHER_KEY));
+    expect(await repairSplitChannelGroup(deps, 'ch-9')).toBe(false);
+    expect(deps.api.getMLSGroupInfo).not.toHaveBeenCalled();
+    expect(deps.mlsStore.getGroupEpoch).not.toHaveBeenCalled();
+  });
+});
+
+describe('encryptMessage split check (train 29, C2 at send)', () => {
+  let deps;
+  let warn;
+
+  beforeEach(() => {
+    deps = makeDeps({ credential: { ...makeCredential(), signingPublicKey: OWN_KEY } });
+    useEpochRow(deps, 0);
+    resetSplitRepairBound();
+    resetEvictionRejoinBound();
+    warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    return () => warn.mockRestore();
+  });
+
+  it('a split device catches up, repairs, and only then encrypts', async () => {
+    deps.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(groupInfoBlob(OTHER_KEY)), epoch: 0 });
+
+    const result = await encryptMessage(deps, 'ch-9', 'hello');
+
+    expect(order(deps.api.getMLSCommitsSinceEpoch)).toBeLessThan(order(deps.api.getMLSGroupInfo));
+    expect(order(deps.mlsStore.deleteGroupStorage)).toBeLessThan(order(deps.hushCrypto.createMessage));
+    expect(order(deps.hushCrypto.mergePendingCommit)).toBeLessThan(order(deps.hushCrypto.createMessage));
+    expect(deps.hushCrypto.joinGroupExternal).toHaveBeenCalledTimes(1);
+    expect(deps.hushCrypto.createMessage).toHaveBeenCalledTimes(1);
+    expect(Array.from(result.messageBytes)).toEqual([25, 26, 27]);
+  });
+
+  it('a healthy creator sends with no repair', async () => {
+    deps.api.getMLSGroupInfo.mockResolvedValue({ groupInfo: b64(groupInfoBlob(OWN_KEY)), epoch: 0 });
+
+    await encryptMessage(deps, 'ch-9', 'hello');
+
+    expect(deps.mlsStore.deleteGroupStorage).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.joinGroupExternal).not.toHaveBeenCalled();
+    expect(deps.hushCrypto.createMessage).toHaveBeenCalledTimes(1);
+  });
+
+  it('a failing split check never blocks the send', async () => {
+    deps.api.getMLSGroupInfo.mockRejectedValue(new Error('Failed to fetch'));
+
+    const result = await encryptMessage(deps, 'ch-9', 'hello');
+
+    expect(Array.from(result.messageBytes)).toEqual([25, 26, 27]);
   });
 });
