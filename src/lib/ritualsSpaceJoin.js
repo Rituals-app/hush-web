@@ -9,9 +9,9 @@
  * - Normal open (SpacePage -> chat): SpacePage calls expectSpaceJoined before
  *   it shows the chat; the chat's own group step (useMLS ensureChannelGroup,
  *   unchanged) then reports through reportSpaceChannelGroup. Once per open the
- *   host hears `{type:"joined", device}` on success, or the page's existing
- *   error message `{type:"error", reason:"join_failed"}` on failure (the chat
- *   stays and joins lazily on the first message, as before). Never both.
+ *   host hears `{type:"joined", device}` on success. A failure sends nothing:
+ *   the chat stays and joins lazily on the first message, as before, and the
+ *   page's `error` message stays reserved for terminal screens.
  * - Quiet join page (SpacePage with a `quiet:true` ticket): createQuietJoiner
  *   claims each ticket and joins its text group with joinSpaceTextGroup, one at
  *   a time, answering `{type:"joined", device, n}` or
@@ -70,8 +70,8 @@ export function resetSpaceJoinedExpectation() {
 
 /**
  * The chat's group step finished for `channelId` of `serverId`. When an open
- * expects it, the host hears `joined` (ok) or the existing error message
- * (not ok), once. Anything else is ignored.
+ * expects it, the host hears `joined` (ok) once; a failure (not ok) ends the
+ * expectation and sends nothing. Anything else is ignored.
  *
  * @param {{ serverId: string, channelId: string, ok: boolean, post?: (message: object) => void }} result
  * @returns {Promise<'joined'|'failed'|'ignored'>}
@@ -80,15 +80,11 @@ export async function reportSpaceChannelGroup({ serverId, channelId, ok, post = 
   if (!expected || !serverId || serverId !== expected.serverId || !channelId) return 'ignored';
   const open = expected;
   expected = null;
-  if (ok !== true) {
-    post({ type: 'error', reason: 'join_failed' });
-    return 'failed';
-  }
+  if (ok !== true) return 'failed';
   let device;
   try {
     device = await spaceDeviceTag(open.userId, open.deviceId);
   } catch {
-    post({ type: 'error', reason: 'join_failed' });
     return 'failed';
   }
   post({ type: 'joined', device });
@@ -154,6 +150,9 @@ export function quietJoinReason(err, classify) {
 /** Thrown by a run that reloads the page instead of answering. */
 export const QUIET_JOIN_RELOADING = 'reloading';
 
+/** How long one quiet join may take before the host hears `timeout`. */
+export const QUIET_JOIN_RUN_TIMEOUT_MS = 25_000;
+
 /**
  * One background joiner per quiet page. `run(ticket)` claims and joins and
  * resolves with this device's tag; the joiner answers the host. One at a time:
@@ -161,10 +160,15 @@ export const QUIET_JOIN_RELOADING = 'reloading';
  * this device) is answered `join-failed` with `busy`. `n` counts this page's
  * successful joins.
  *
+ * A run that has not settled after `timeoutMs` is answered `timeout`. The
+ * joiner stays busy until that run really settles (a group step is never cut
+ * off and two runs never overlap), and the late result is not answered: one
+ * ticket gets one answer.
+ *
  * @param {{ run: (ticket: string) => Promise<{ device: string }>, post?: (message: object) => void,
- *   classify?: (err: unknown) => string }} options
+ *   classify?: (err: unknown) => string, timeoutMs?: number }} options
  */
-export function createQuietJoiner({ run, post = postToRitualsHost, classify }) {
+export function createQuietJoiner({ run, post = postToRitualsHost, classify, timeoutMs = QUIET_JOIN_RUN_TIMEOUT_MS }) {
   let running = false;
   let held = false;
   let count = 0;
@@ -199,18 +203,37 @@ export function createQuietJoiner({ run, post = postToRitualsHost, classify }) {
         return 'busy';
       }
       running = true;
-      try {
-        const { device } = await run(ticket);
-        count += 1;
-        post({ type: 'joined', device, n: count });
-        running = false;
-        return 'joined';
-      } catch (err) {
-        if (err?.code === QUIET_JOIN_RELOADING) return 'reloading'; // stays busy until the reload
-        running = false;
-        answerFailure(quietJoinReason(err, classify));
+      const settled = (async () => {
+        try {
+          const { device } = await run(ticket);
+          return { ok: true, device };
+        } catch (err) {
+          return { ok: false, err };
+        }
+      })();
+      // Registered before the race below, so `running` is already false when
+      // the answer goes out. A reloading run stays busy until the reload.
+      void settled.then((result) => {
+        if (result.ok || result.err?.code !== QUIET_JOIN_RELOADING) running = false;
+      });
+      let timer = null;
+      const timedOut = new Promise((resolve) => {
+        timer = setTimeout(() => resolve({ timedOut: true }), timeoutMs);
+      });
+      const first = await Promise.race([settled, timedOut]);
+      clearTimeout(timer);
+      if (first.timedOut) {
+        answerFailure('timeout');
         return 'failed';
       }
+      if (first.ok) {
+        count += 1;
+        post({ type: 'joined', device: first.device, n: count });
+        return 'joined';
+      }
+      if (first.err?.code === QUIET_JOIN_RELOADING) return 'reloading';
+      answerFailure(quietJoinReason(first.err, classify));
+      return 'failed';
     },
   };
 }

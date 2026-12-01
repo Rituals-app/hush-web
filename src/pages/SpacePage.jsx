@@ -294,8 +294,9 @@ export default function SpacePage() {
   const hints = useMemo(() => (ticket ? readSpaceTicketHints(ticket) : null), [ticket]);
   const userId = auth.user?.id ?? null;
   const token = auth.token ?? null;
-  // Quiet join page (train 27): chosen by the ticket this page entry runs on.
-  const quiet = hints?.quiet === true;
+  // Quiet join page (train 27): chosen by the ticket this page entry runs on,
+  // and only inside the Rituals host (its frame or the native web view).
+  const quiet = hints?.quiet === true && isEmbedded();
   const quietRef = useRef(quiet);
   quietRef.current = quiet;
   const quietStartedRef = useRef(false);
@@ -361,9 +362,16 @@ export default function SpacePage() {
   // quiet join page a newer quiet ticket (the native host's way to send one)
   // is one more join instead; a ticket a person opened leaves quiet mode.
   useEffect(() => subscribeSpaceTicket((next) => {
-    if (quietRef.current && isQuietSpaceTicket(next)) {
+    const nextQuiet = isEmbedded() && isQuietSpaceTicket(next);
+    if (quietRef.current && nextQuiet) {
       void joinerRef.current.submit(next);
       return;
+    }
+    if (!nextQuiet) {
+      // A person opened a Space here: a quiet ticket that comes later starts
+      // the quiet page afresh (set-up first, then its own first run).
+      quietStartedRef.current = false;
+      joinerRef.current.hold();
     }
     setTicket(next);
     setClaim(null);
@@ -457,7 +465,9 @@ export default function SpacePage() {
   const locked = bootState === 'needs_pin' || bootState === 'pin_setup'
     || (bootState === 'needs_login' && auth.hasVault);
   useEffect(() => {
-    if (!quiet || !ticket || errorKind || !locked) return undefined;
+    // Once the joiner has started it answers for itself: a later lock (or a
+    // dropped session) must not answer a ticket that is still running.
+    if (!quiet || !ticket || errorKind || !locked || quietStartedRef.current) return undefined;
     const timer = setTimeout(() => fail('locked'), QUIET_LOCKED_GRACE_MS);
     return () => clearTimeout(timer);
   }, [quiet, ticket, errorKind, locked, fail]);
@@ -524,10 +534,11 @@ export default function SpacePage() {
   }, [quiet, claim, errorKind, bootState, refreshGuilds, navigate, ticket, hints, fail]);
 
   // ── Watchdog: never spin forever (offline unlock, slow boot) ────────────
-  // The quiet page watches only its setup: once the joiner runs it answers.
+  // The quiet page watches only its setup: once the joiner runs it answers,
+  // also when the session drops for a moment during a run.
   const quietRunning = quiet && signedIn && Boolean(token) && Boolean(userId);
   useEffect(() => {
-    if (!ticket || errorKind || quietRunning) return undefined;
+    if (!ticket || errorKind || quietRunning || (quiet && quietStartedRef.current)) return undefined;
     if (bootState === 'needs_pin' || bootState === 'pin_setup') return undefined;
     if (bootState === 'needs_login' && auth.hasVault) return undefined;
     const timer = setTimeout(() => fail(quiet ? 'timeout' : 'network'), STALL_TIMEOUT_MS);

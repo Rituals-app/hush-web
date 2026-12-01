@@ -227,6 +227,53 @@ describe('SpacePage quiet join page', () => {
     expect(container.textContent).toBe('');
   });
 
+  it('a quiet ticket after a ticket a person opened starts the quiet page afresh', async () => {
+    renderPage();
+    const device = await spaceDeviceTag('synthetic-user', 'synthetic-device');
+    await waitFor(() => expect(posted).toContainEqual({ type: 'joined', device, n: 1 }));
+    await act(async () => { ticketListener.current(OPEN); });
+    await act(async () => { ticketListener.current(QUIET_2); });
+    await waitFor(() => expect(posted).toContainEqual({ type: 'joined', device, n: 2 }));
+    expect(mockJoin).toHaveBeenCalledTimes(2);
+  });
+
+  it('a session that drops while a run is in flight gets that ticket one answer only', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const slow = deferred();
+    mockJoin.mockImplementationOnce(() => slow.promise);
+    // A new element each time, so a rerender reads the changed auth state.
+    const tree = () => (
+      <MemoryRouter initialEntries={['/space']}>
+        <Routes>
+          <Route path="/space" element={<SpacePage />} />
+          <Route path="*" element={<div>navigated away</div>} />
+        </Routes>
+      </MemoryRouter>
+    );
+    const view = render(tree());
+    for (let i = 0; i < 50 && mockJoin.mock.calls.length === 0; i++) {
+      await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    }
+    expect(mockJoin).toHaveBeenCalledTimes(1);
+    const answers = () => posted.filter((m) => m.type === 'joined' || m.type === 'join-failed');
+    // The identity locks mid-run: the page's 4 s lock answer must not fire.
+    bootState.current = 'needs_pin';
+    authState.current = { ...authState.current, user: null, token: null };
+    view.rerender(tree());
+    await act(async () => { vi.advanceTimersByTime(5_000); });
+    expect(answers()).toEqual([]);
+    // Signed in again without a session yet: the set-up watchdog must not fire
+    // either. Only the run's own time limit answers, once.
+    bootState.current = 'ready';
+    view.rerender(tree());
+    await act(async () => { vi.advanceTimersByTime(26_000); });
+    expect(answers()).toEqual([{ type: 'join-failed', reason: 'timeout' }]);
+    // The late result is not answered.
+    await act(async () => { slow.resolve('joined'); });
+    await act(async () => { await Promise.resolve(); });
+    expect(answers()).toEqual([{ type: 'join-failed', reason: 'timeout' }]);
+  });
+
   it('the parent join message is refused once the quiet page is gone', async () => {
     const view = renderPage();
     const device = await spaceDeviceTag('synthetic-user', 'synthetic-device');

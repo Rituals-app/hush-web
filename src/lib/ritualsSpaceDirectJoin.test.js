@@ -9,12 +9,14 @@ import {
   RITUALS_PARENT_ORIGIN,
   SPACE_PEER_MAX,
   SPACE_TICKET_STORAGE_KEY,
+  captureSpaceTicketFromLocation,
   clearSpaceTicket,
   handleRitualsParentMessage,
   hasPendingQuietJoin,
   hasPendingSpaceEntry,
   isOtherSpaceAccount,
   isQuietSpaceTicket,
+  readSpaceTicket,
   readSpaceTicketHints,
   sanitizeSpacePeer,
   setQuietJoinHandler,
@@ -99,14 +101,43 @@ describe('readSpaceTicketHints (train 27 hints)', () => {
 describe('a quiet ticket never takes the session over', () => {
   afterEach(() => {
     clearSpaceTicket();
+    delete window.webkit;
     window.history.replaceState(null, '', '/');
   });
 
+  function inRitualsHost() {
+    window.webkit = { messageHandlers: { ritualsSpace: { postMessage: () => {} } } };
+  }
+
   it('hasPendingSpaceEntry is false and hasPendingQuietJoin true for a quiet ticket on /space', () => {
+    inRitualsHost();
     window.history.replaceState(null, '', '/space');
     sessionStorage.setItem(SPACE_TICKET_STORAGE_KEY, ticketFor({ ...BASE, quiet: true }));
     expect(hasPendingSpaceEntry()).toBe(false);
     expect(hasPendingQuietJoin()).toBe(true);
+  });
+
+  it('outside the Rituals host a quiet ticket is never a quiet join', () => {
+    window.history.replaceState(null, '', '/space');
+    sessionStorage.setItem(SPACE_TICKET_STORAGE_KEY, ticketFor({ ...BASE, quiet: true }));
+    expect(hasPendingQuietJoin()).toBe(false);
+  });
+
+  it('a quiet ticket in the address bar of a plain tab is dropped, never kept', () => {
+    const quiet = ticketFor({ ...BASE, quiet: true });
+    window.history.replaceState(null, '', `/space#t=${encodeURIComponent(quiet)}`);
+    expect(captureSpaceTicketFromLocation()).toBeNull();
+    expect(window.location.hash).toBe('');
+    expect(readSpaceTicket()).toBeNull();
+    expect(sessionStorage.getItem(SPACE_TICKET_STORAGE_KEY)).toBeNull();
+  });
+
+  it('inside the Rituals host the same quiet ticket is kept', () => {
+    inRitualsHost();
+    const quiet = ticketFor({ ...BASE, quiet: true });
+    window.history.replaceState(null, '', `/space#t=${encodeURIComponent(quiet)}`);
+    expect(captureSpaceTicketFromLocation()).toBe(quiet);
+    expect(readSpaceTicket()).toBe(quiet);
   });
 
   it('a ticket a person opened still takes it over', () => {
@@ -148,10 +179,20 @@ describe('handleRitualsParentMessage {type:"join"}', () => {
     setQuietJoinHandler(handler);
     expect(handleRitualsParentMessage({ source: window.parent, origin: 'https://evil.example', data: { type: 'join', ticket: TICKET } })).toBe(false);
     expect(handleRitualsParentMessage({ source: {}, origin: RITUALS_PARENT_ORIGIN, data: { type: 'join', ticket: TICKET } })).toBe(false);
-    expect(handleRitualsParentMessage({ source: window.parent, origin: RITUALS_PARENT_ORIGIN, data: { type: 'join', ticket: 'nope' } })).toBe(false);
-    expect(handleRitualsParentMessage({ source: window.parent, origin: RITUALS_PARENT_ORIGIN, data: { type: 'join' } })).toBe(false);
     expect(handler).not.toHaveBeenCalled();
     expect(posted).toEqual([]);
+  });
+
+  it('answers invalid for a malformed ticket from the parent, and runs nothing', () => {
+    const handler = vi.fn();
+    setQuietJoinHandler(handler);
+    expect(handleRitualsParentMessage({ source: window.parent, origin: RITUALS_PARENT_ORIGIN, data: { type: 'join', ticket: 'nope' } })).toBe(true);
+    expect(handleRitualsParentMessage({ source: window.parent, origin: RITUALS_PARENT_ORIGIN, data: { type: 'join' } })).toBe(true);
+    expect(handler).not.toHaveBeenCalled();
+    expect(posted).toEqual([
+      { type: 'join-failed', reason: 'invalid' },
+      { type: 'join-failed', reason: 'invalid' },
+    ]);
   });
 });
 
@@ -210,7 +251,7 @@ describe('device tag', () => {
   });
 });
 
-describe('normal open: joined once, or the error message, never both', () => {
+describe('normal open: joined once, and nothing on failure', () => {
   afterEach(() => resetSpaceJoinedExpectation());
 
   it('reports joined with the device tag once for the expected Space', async () => {
@@ -223,12 +264,12 @@ describe('normal open: joined once, or the error message, never both', () => {
     expect(post).toHaveBeenCalledWith({ type: 'joined', device: await spaceDeviceTag('user-1', 'device-1') });
   });
 
-  it('a failed group step sends the existing error message and never joined', async () => {
+  it('a failed group step sends nothing (no terminal error over a working chat) and never joined', async () => {
     const post = vi.fn();
     expectSpaceJoined({ serverId: 'srv-1', userId: 'user-1', deviceId: 'device-1' });
     expect(await reportSpaceChannelGroup({ serverId: 'srv-1', channelId: 'ch-1', ok: false, post })).toBe('failed');
     expect(await reportSpaceChannelGroup({ serverId: 'srv-1', channelId: 'ch-1', ok: true, post })).toBe('ignored');
-    expect(post.mock.calls).toEqual([[{ type: 'error', reason: 'join_failed' }]]);
+    expect(post).not.toHaveBeenCalled();
   });
 
   it('says nothing when no open expects it (switching channels inside the app)', async () => {
@@ -306,6 +347,30 @@ describe('quiet joiner', () => {
     expect(await joiner.submit('t1')).toBe('reloading');
     expect(post).not.toHaveBeenCalled();
     expect(joiner.busy).toBe(true);
+  });
+
+  it('a run that hangs is answered timeout once; the late result is not answered', async () => {
+    const post = vi.fn();
+    const hung = deferred();
+    const run = vi.fn()
+      .mockImplementationOnce(() => hung.promise)
+      .mockImplementationOnce(async () => ({ device: 'abcdabcdabcdabcd' }));
+    const joiner = createQuietJoiner({ run, post, timeoutMs: 20 });
+    expect(await joiner.submit('t1')).toBe('failed');
+    expect(post.mock.calls).toEqual([[{ type: 'join-failed', reason: 'timeout' }]]);
+    // Still running: a second ticket never overlaps it.
+    expect(joiner.busy).toBe(true);
+    expect(await joiner.submit('t2')).toBe('busy');
+    hung.resolve({ device: 'abcdabcdabcdabcd' });
+    await hung.promise;
+    await Promise.resolve();
+    expect(joiner.busy).toBe(false);
+    expect(post.mock.calls.map(([m]) => m)).toEqual([
+      { type: 'join-failed', reason: 'timeout' },
+      { type: 'join-failed', reason: 'busy' },
+    ]);
+    expect(await joiner.submit('t3')).toBe('joined');
+    expect(post).toHaveBeenLastCalledWith({ type: 'joined', device: 'abcdabcdabcdabcd', n: 1 });
   });
 
   it('quietJoinReason falls back to network for anything unknown', () => {

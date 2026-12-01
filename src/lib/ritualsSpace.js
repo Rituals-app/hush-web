@@ -243,6 +243,10 @@ export function captureSpaceTicketFromLocation(options = {}) {
     // replaceState can throw in sandboxed contexts; nothing else to do.
   }
   if (!ticket) return null;
+  // A quiet join ticket works only inside the Rituals host (its frame or the
+  // native web view). Anywhere else it would wipe and claim with nothing on
+  // screen, so it is dropped here, before any account check or claim.
+  if (readSpaceTicketHints(ticket)?.quiet === true && !isEmbedded()) return null;
 
   memoryTicket = ticket;
   writeSessionTicket(ticket);
@@ -333,10 +337,10 @@ export function hasPendingSpaceEntry() {
   return Boolean(ticket) && !isQuietSpaceTicket(ticket);
 }
 
-/** True when this page load holds a quiet join ticket on `/space`. */
+/** True when this page load holds a quiet join ticket on `/space` inside the Rituals host. */
 export function hasPendingQuietJoin() {
   if (typeof window === 'undefined') return false;
-  return isSpacePath(window.location.pathname) && isQuietSpaceTicket(readSpaceTicket());
+  return isSpacePath(window.location.pathname) && isEmbedded() && isQuietSpaceTicket(readSpaceTicket());
 }
 
 // ── Ticket payload (display fields only; unverified) ───────────────────────
@@ -746,9 +750,9 @@ export function installEmbeddedHistory() {
  * title}` with the space name, and `{type:"error", reason}` when the page
  * shows a terminal error instead of a space. Train 27 adds
  * `{type:"joined", device, n?}` once this device holds the Space's text
- * group, `{type:"join-failed", reason}` from the quiet join page, and
- * `{type:"error", reason:"join_failed"}` when a normal open could not join
- * the group (the chat stays; it joins lazily on the first message). In a frame they go to
+ * group and `{type:"join-failed", reason}` from the quiet join page. A
+ * normal open that could not join the group sends nothing (the chat stays;
+ * it joins lazily on the first message). In a frame they go to
  * ritualsParentOrigin() (https://rituals.app; a loopback origin on a local
  * stack).
  *
@@ -852,7 +856,12 @@ export function handleRitualsParentMessage(event) {
     return true;
   }
   if (data.type === 'join') {
-    if (!isPlausibleSpaceTicket(data.ticket)) return false;
+    // Past the origin and source check: a malformed ticket is answered too,
+    // so the host never waits out its timeout.
+    if (!isPlausibleSpaceTicket(data.ticket)) {
+      postToRitualsHost({ type: 'join-failed', reason: 'invalid' });
+      return true;
+    }
     if (!quietJoinHandler) {
       postToRitualsHost({ type: 'join-failed', reason: 'not_quiet' });
       return true;
